@@ -1,0 +1,828 @@
+// Package salvage copies samples that still lie inside an mdat.
+package salvage
+
+import (
+	"encoding/binary"
+	"io"
+	"time"
+
+	"github.com/deepch/mp4-recovery-tools/internal/boxtree"
+	"github.com/deepch/mp4-recovery-tools/internal/report"
+	"github.com/deepch/vdk/av"
+	"github.com/deepch/vdk/codec/aacparser"
+	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/deepch/vdk/codec/h265parser"
+	"github.com/deepch/vdk/format/mp4/mp4io"
+)
+
+// Sample is one kept access unit or audio frame.
+// Ticks and Timescale are the original values when TimeKnown is set.
+// Duration is filled for callers; the writer uses Ticks so the count round-trips.
+type Sample struct {
+	Track          int
+	DecodeTime     time.Duration
+	CompositionOff time.Duration
+	Duration       time.Duration
+	Keyframe       bool
+	TimeKnown      bool
+	Data           []byte
+	Ticks          int64
+	Timescale      int32
+	CttsTicks      int64
+}
+
+// Track is one playable track. FourCC is the fourcc that will be written.
+type Track struct {
+	Kind       string
+	Codec      av.CodecData
+	FourCC     string
+	Samples    []Sample
+	Dropped    int
+	Timescale  int
+	FrameTicks int64
+}
+
+// Media is the salvage result. EncryptedOnly is set when every track was encrypted.
+type Media struct {
+	Tracks        []Track
+	Warnings      []report.Warning
+	EncryptedOnly bool
+}
+
+// Collect reads sample bytes for the boxes tree walked.
+func Collect(r io.ReaderAt, size int64, tree *boxtree.Tree) Media {
+	c := &collector{r: r, size: size, tree: tree}
+	if tree == nil {
+		return Media{}
+	}
+	c.collect()
+	return c.out
+}
+
+type collector struct {
+	r    io.ReaderAt
+	size int64
+	tree *boxtree.Tree
+	out  Media
+}
+
+func (c *collector) warn(code string, detail string) {
+	c.out.Warnings = append(c.out.Warnings, report.Warning{Code: code, Detail: detail})
+}
+
+func (c *collector) collect() {
+	if len(c.tree.Moof) > 0 {
+		c.warn(report.WarnFragmentedFlattened, "")
+	}
+	if c.tree.Movie != nil && !c.tablesEmpty() && c.parsedFrags() == 0 {
+		c.fromMovie()
+		return
+	}
+	if c.tree.Movie != nil && c.parsedFrags() > 0 && c.tablesEmpty() {
+		c.fromMovieHeaders()
+		c.fromFragments()
+		c.dropEmpty()
+		return
+	}
+	if c.tree.Movie != nil {
+		c.fromMovie()
+		if len(c.out.Tracks) > 0 {
+			return
+		}
+	}
+	if c.tree.Movie == nil {
+		c.scanElementary()
+	}
+}
+
+func (c *collector) parsedFrags() int {
+	n := 0
+	for _, fr := range c.tree.Frags {
+		if fr.Movie != nil && fr.Err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *collector) tablesEmpty() bool {
+	if c.tree.Movie == nil {
+		return true
+	}
+	for _, tr := range c.tree.Movie.Tracks {
+		st := sampleTable(tr)
+		if st != nil && st.ChunkOffset != nil && len(st.ChunkOffset.Entries) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *collector) fromMovie() {
+	traks := trakNodes(c.tree.Moov)
+	enc := 0
+	seen := 0
+	for i, tr := range c.tree.Movie.Tracks {
+		seen++
+		var node *boxtree.Node
+		if i < len(traks) {
+			node = traks[i]
+		}
+		info, ok := c.inspect(tr, node)
+		if !ok {
+			continue
+		}
+		if info.encrypted {
+			enc++
+			c.warn(report.WarnEncrypted, info.detail)
+			continue
+		}
+		if info.external {
+			c.warn(report.WarnExternalData, info.detail)
+			continue
+		}
+		if info.unsupported {
+			c.warn(report.WarnCodecUnsupported, info.detail)
+			continue
+		}
+		samples, dropped, inconsistent := c.tableSamples(tr, node, info)
+		if inconsistent {
+			c.warn(report.WarnSampleTableInconsistent, info.fourcc)
+		}
+		if dropped > 0 {
+			c.warn(report.WarnSampleOutOfRange, info.fourcc)
+		}
+		if info.kind == "video" && len(samples) > 0 && !anyKey(samples) {
+			c.warn(report.WarnNoKeyframe, info.fourcc)
+			dropped += len(samples)
+			samples = nil
+		}
+		if len(samples) == 0 {
+			continue
+		}
+		c.out.Tracks = append(c.out.Tracks, Track{
+			Kind:       info.kind,
+			Codec:      info.codec,
+			FourCC:     info.fourcc,
+			Samples:    samples,
+			Dropped:    dropped,
+			Timescale:  int(info.timescale),
+			FrameTicks: info.frameTicks,
+		})
+	}
+	c.out.EncryptedOnly = seen > 0 && enc == seen
+}
+
+// fromMovieHeaders records encryption and unsupported codecs when samples
+// come from fragments rather than sample tables.
+func (c *collector) fromMovieHeaders() {
+	traks := trakNodes(c.tree.Moov)
+	enc := 0
+	seen := 0
+	for i, tr := range c.tree.Movie.Tracks {
+		seen++
+		var node *boxtree.Node
+		if i < len(traks) {
+			node = traks[i]
+		}
+		info, ok := c.inspect(tr, node)
+		if !ok {
+			continue
+		}
+		if info.encrypted {
+			enc++
+			c.warn(report.WarnEncrypted, info.detail)
+			c.out.Tracks = append(c.out.Tracks, Track{Kind: info.kind, FourCC: info.fourcc})
+			continue
+		}
+		if info.external {
+			c.warn(report.WarnExternalData, info.detail)
+			c.out.Tracks = append(c.out.Tracks, Track{})
+			continue
+		}
+		if info.unsupported {
+			c.warn(report.WarnCodecUnsupported, info.detail)
+			c.out.Tracks = append(c.out.Tracks, Track{})
+			continue
+		}
+		c.out.Tracks = append(c.out.Tracks, Track{
+			Kind:       info.kind,
+			Codec:      info.codec,
+			FourCC:     info.fourcc,
+			Timescale:  int(info.timescale),
+			FrameTicks: info.frameTicks,
+		})
+	}
+	c.out.EncryptedOnly = seen > 0 && enc == seen
+	_ = traks
+}
+
+func (c *collector) dropEmpty() {
+	var keep []Track
+	for _, tr := range c.out.Tracks {
+		if tr.Kind == "video" && len(tr.Samples) > 0 && !anyKey(tr.Samples) {
+			c.warn(report.WarnNoKeyframe, tr.FourCC)
+			continue
+		}
+		if len(tr.Samples) == 0 {
+			continue
+		}
+		keep = append(keep, tr)
+	}
+	c.out.Tracks = keep
+}
+
+type entryInfo struct {
+	kind        string
+	fourcc      string
+	codec       av.CodecData
+	encrypted   bool
+	external    bool
+	unsupported bool
+	detail      string
+	timescale   int32
+	frameTicks  int64
+	sync        map[int]bool
+	hasSync     bool
+}
+
+func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, bool) {
+	info := entryInfo{timescale: timescaleOf(tr), frameTicks: 1024}
+	if externalTrack(tr) {
+		info.external = true
+		info.detail = "dref"
+		return info, true
+	}
+	raw := c.trakBytes(node)
+	if encryptedTrack(tr, raw) {
+		info.encrypted = true
+		info.detail = frmaDetail(tr, raw)
+		return info, true
+	}
+	codec, fourcc, kind, err := codecOf(tr)
+	if err != nil {
+		if fourcc == "" {
+			fourcc = "unknown"
+		}
+		info.unsupported = true
+		info.detail = fourcc
+		return info, true
+	}
+	info.codec = codec
+	info.fourcc = fourcc
+	info.kind = kind
+	if st := sampleTable(tr); st != nil && st.SyncSample != nil {
+		info.hasSync = true
+		info.sync = map[int]bool{}
+		for _, n := range st.SyncSample.Entries {
+			info.sync[int(n)] = true
+		}
+	}
+	return info, true
+}
+
+func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entryInfo) ([]Sample, int, bool) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleToChunk == nil || len(st.SampleToChunk.Entries) == 0 {
+		return nil, 0, true
+	}
+	sizes, ok := c.sizes(st, node)
+	if !ok || len(sizes) == 0 {
+		return nil, 0, true
+	}
+	chunks, ok := c.chunks(st, node)
+	if !ok || len(chunks) == 0 {
+		return nil, 0, true
+	}
+	locs, inconsistent := locate(chunks, st.SampleToChunk.Entries, sizes)
+	if len(locs) == 0 {
+		return nil, 0, true
+	}
+	durs := expandStts(st.TimeToSample, len(sizes))
+	ctts := expandCtts(st.CompositionOffset, len(sizes))
+	var samples []Sample
+	dropped := 0
+	var clock int64
+	for _, loc := range locs {
+		if !inside(c.tree, loc.off, int64(loc.size), c.size) || loc.size == 0 {
+			dropped++
+			continue
+		}
+		buf := make([]byte, loc.size)
+		n, err := c.r.ReadAt(buf, loc.off)
+		if err != nil || n != len(buf) {
+			dropped++
+			continue
+		}
+		buf = normalize(buf, info.kind)
+		s := Sample{Data: buf, Timescale: info.timescale}
+		if info.hasSync {
+			s.Keyframe = info.sync[loc.index+1]
+		} else if info.kind == "video" {
+			s.Keyframe = keyframeNAL(buf, info.fourcc)
+		}
+		if loc.index < len(durs) && info.timescale > 0 {
+			s.TimeKnown = true
+			s.Ticks = int64(durs[loc.index])
+			s.Duration = ticksToDur(s.Ticks, int64(info.timescale))
+			s.DecodeTime = ticksToDur(clock, int64(info.timescale))
+			clock += s.Ticks
+		}
+		if loc.index < len(ctts) {
+			s.CttsTicks = int64(ctts[loc.index])
+			if info.timescale > 0 {
+				s.CompositionOff = ticksToDur(s.CttsTicks, int64(info.timescale))
+			}
+		}
+		samples = append(samples, s)
+	}
+	if len(locs) != len(sizes) {
+		inconsistent = true
+	}
+	return samples, dropped, inconsistent
+}
+
+func ticksToDur(ticks, scale int64) time.Duration {
+	if scale <= 0 {
+		return 0
+	}
+	return time.Duration(ticks) * time.Second / time.Duration(scale)
+}
+
+func anyKey(ss []Sample) bool {
+	for _, s := range ss {
+		if s.Keyframe {
+			return true
+		}
+	}
+	return false
+}
+
+type located struct {
+	off   int64
+	size  uint32
+	index int
+}
+
+func locate(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
+	if len(entries) == 0 {
+		return nil, true
+	}
+	spc := make([]uint32, len(chunks))
+	inconsistent := false
+	for i, e := range entries {
+		if e.FirstChunk < 1 {
+			return nil, true
+		}
+		end := len(chunks) + 1
+		if i+1 < len(entries) {
+			end = int(entries[i+1].FirstChunk)
+		}
+		for c := int(e.FirstChunk); c < end && c <= len(chunks); c++ {
+			spc[c-1] = e.SamplesPerChunk
+		}
+	}
+	var out []located
+	si := 0
+	for ci, off := range chunks {
+		pos := off
+		n := int(spc[ci])
+		if n == 0 {
+			inconsistent = true
+			continue
+		}
+		for k := 0; k < n; k++ {
+			if si >= len(sizes) {
+				return out, true
+			}
+			out = append(out, located{off: pos, size: sizes[si], index: si})
+			pos += int64(sizes[si])
+			si++
+		}
+	}
+	if si != len(sizes) {
+		inconsistent = true
+	}
+	return out, inconsistent
+}
+
+func expandStts(st *mp4io.TimeToSample, n int) []uint32 {
+	if st == nil {
+		return nil
+	}
+	var d []uint32
+	for _, e := range st.Entries {
+		for i := uint32(0); i < e.Count && len(d) < n; i++ {
+			d = append(d, e.Duration)
+		}
+	}
+	return d
+}
+
+func expandCtts(st *mp4io.CompositionOffset, n int) []uint32 {
+	if st == nil {
+		return nil
+	}
+	var d []uint32
+	for _, e := range st.Entries {
+		for i := uint32(0); i < e.Count && len(d) < n; i++ {
+			d = append(d, e.Offset)
+		}
+	}
+	return d
+}
+
+func (c *collector) sizes(st *mp4io.SampleTable, trak *boxtree.Node) ([]uint32, bool) {
+	if st.SampleSize == nil {
+		return nil, false
+	}
+	if st.SampleSize.SampleSize == 0 {
+		return append([]uint32{}, st.SampleSize.Entries...), true
+	}
+	node := findFour(trak, "stsz")
+	if node == nil {
+		return nil, false
+	}
+	b, err := readExact(c.r, node.Offset, node.Actual)
+	if err != nil || len(b) < 20 {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint32(b[16:20])
+	if count > 10_000_000 {
+		return nil, false
+	}
+	out := make([]uint32, count)
+	for i := range out {
+		out[i] = st.SampleSize.SampleSize
+	}
+	return out, true
+}
+
+func (c *collector) chunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int64, bool) {
+	if st.ChunkOffset != nil && len(st.ChunkOffset.Entries) > 0 {
+		out := make([]int64, len(st.ChunkOffset.Entries))
+		for i, v := range st.ChunkOffset.Entries {
+			out[i] = int64(v)
+		}
+		return out, true
+	}
+	node := findFour(trak, "co64")
+	if node == nil {
+		return nil, false
+	}
+	b, err := readExact(c.r, node.Offset, node.Actual)
+	if err != nil || len(b) < 16 {
+		return nil, false
+	}
+	count := binary.BigEndian.Uint32(b[12:16])
+	if 16+int(count)*8 > len(b) || count > 10_000_000 {
+		return nil, false
+	}
+	out := make([]int64, count)
+	for i := range out {
+		out[i] = int64(binary.BigEndian.Uint64(b[16+8*i:]))
+	}
+	return out, true
+}
+
+func inside(tree *boxtree.Tree, start, size, fileSize int64) bool {
+	if size < 0 || start < 0 || start+size > fileSize {
+		return false
+	}
+	end := start + size
+	for _, m := range tree.Mdat {
+		p0 := m.Offset + int64(m.HeaderLen)
+		p1 := m.Offset + m.Actual
+		if start >= p0 && end <= p1 {
+			return true
+		}
+	}
+	return false
+}
+
+func normalize(b []byte, kind string) []byte {
+	if kind == "audio" {
+		return stripADTS(b)
+	}
+	if kind != "video" {
+		return b
+	}
+	return toAVCC(b)
+}
+
+func stripADTS(b []byte) []byte {
+	if len(b) < 7 || b[0] != 0xff || b[1]&0xf6 != 0xf0 {
+		return b
+	}
+	_, hdr, frame, _, err := aacparser.ParseADTSHeader(b)
+	if err != nil || hdr <= 0 || hdr > len(b) || frame > len(b) {
+		return b
+	}
+	return append([]byte{}, b[hdr:frame]...)
+}
+
+func toAVCC(b []byte) []byte {
+	nalus, typ := h264parser.SplitNALUs(b)
+	if typ != h264parser.NALU_ANNEXB {
+		nalus, typ = h265parser.SplitNALUs(b)
+		if typ != h265parser.NALU_ANNEXB {
+			return b
+		}
+	}
+	var out []byte
+	for _, n := range nalus {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(n)))
+		out = append(out, l[:]...)
+		out = append(out, n...)
+	}
+	if len(out) == 0 {
+		return b
+	}
+	return out
+}
+
+func keyframeNAL(b []byte, fourcc string) bool {
+	if fourcc == "hvc1" {
+		return hevcIRAP(b)
+	}
+	nalus, typ := h264parser.SplitNALUs(b)
+	if typ == h264parser.NALU_RAW && len(b) > 4 {
+		return b[4]&0x1f == 5
+	}
+	for _, n := range nalus {
+		if len(n) > 0 && n[0]&0x1f == 5 {
+			return true
+		}
+	}
+	return false
+}
+
+func hevcIRAP(b []byte) bool {
+	nalus, _ := h265parser.SplitNALUs(b)
+	for _, n := range nalus {
+		if len(n) == 0 {
+			continue
+		}
+		t := (n[0] >> 1) & 0x3f
+		if t >= 16 && t <= 21 {
+			return true
+		}
+	}
+	return false
+}
+
+func sampleTable(tr *mp4io.Track) *mp4io.SampleTable {
+	if tr == nil || tr.Media == nil || tr.Media.Info == nil {
+		return nil
+	}
+	return tr.Media.Info.Sample
+}
+
+func timescaleOf(tr *mp4io.Track) int32 {
+	if tr != nil && tr.Media != nil && tr.Media.Header != nil && tr.Media.Header.TimeScale > 0 {
+		return tr.Media.Header.TimeScale
+	}
+	return 0
+}
+
+func externalTrack(tr *mp4io.Track) bool {
+	if tr == nil || tr.Media == nil || tr.Media.Info == nil || tr.Media.Info.Data == nil {
+		return false
+	}
+	ref := tr.Media.Info.Data.Refer
+	if ref == nil || ref.Url == nil {
+		return false
+	}
+	return ref.Url.Flags&0x1 == 0
+}
+
+func encryptedTrack(tr *mp4io.Track, raw []byte) bool {
+	if hasBox(raw, "senc") || hasBox(raw, "sinf") {
+		return true
+	}
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return false
+	}
+	sd := st.SampleDesc
+	for _, u := range sd.Unknowns {
+		d, ok := u.(*mp4io.Dummy)
+		if !ok {
+			continue
+		}
+		tag := tagString(d.Tag_)
+		if tag == "encv" || tag == "enca" || hasBox(d.Data, "sinf") || hasBox(d.Data, "senc") {
+			return true
+		}
+	}
+	return false
+}
+
+func frmaDetail(tr *mp4io.Track, raw []byte) string {
+	if s := frmaPayload(raw); s != "" {
+		return s
+	}
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return "encv"
+	}
+	for _, u := range st.SampleDesc.Unknowns {
+		d, ok := u.(*mp4io.Dummy)
+		if !ok {
+			continue
+		}
+		if s := frmaPayload(d.Data); s != "" {
+			return s
+		}
+		tag := tagString(d.Tag_)
+		if tag == "encv" || tag == "enca" {
+			return tag
+		}
+	}
+	return "encv"
+}
+
+func (c *collector) trakBytes(n *boxtree.Node) []byte {
+	if n == nil || n.Actual <= 0 || n.Actual > 2<<20 {
+		return nil
+	}
+	b, err := readExact(c.r, n.Offset, n.Actual)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func codecOf(tr *mp4io.Track) (av.CodecData, string, string, error) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
+	}
+	sd := st.SampleDesc
+	if sd.AVC1Desc != nil {
+		return avcCodec(sd.AVC1Desc)
+	}
+	if sd.HV1Desc != nil {
+		return hevcCodec(sd.HV1Desc)
+	}
+	if sd.MP4ADesc != nil {
+		return aacCodec(sd.MP4ADesc)
+	}
+	for _, u := range sd.Unknowns {
+		d, ok := u.(*mp4io.Dummy)
+		if !ok {
+			continue
+		}
+		tag := tagString(d.Tag_)
+		switch tag {
+		case "avc1", "avc3":
+			var desc mp4io.AVC1Desc
+			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
+				return nil, tag, "video", err
+			}
+			cd, _, _, err := avcCodec(&desc)
+			if err != nil {
+				return nil, "avc1", "video", err
+			}
+			return cd, "avc1", "video", nil
+		case "hvc1", "hev1":
+			var desc mp4io.HV1Desc
+			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
+				return nil, tag, "video", err
+			}
+			cd, _, _, err := hevcCodec(&desc)
+			if err != nil {
+				return nil, "hvc1", "video", err
+			}
+			return cd, "hvc1", "video", nil
+		case "mp4a":
+			var desc mp4io.MP4ADesc
+			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
+				return nil, tag, "audio", err
+			}
+			return aacCodec(&desc)
+		default:
+			if tag == "encv" || tag == "enca" {
+				continue
+			}
+			return nil, tag, "", report.Errorf(report.WarnCodecUnsupported, "%s", tag)
+		}
+	}
+	if sd.G711Desc != nil {
+		return nil, "g711", "audio", report.Errorf(report.WarnCodecUnsupported, "g711")
+	}
+	return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
+}
+
+func avcCodec(d *mp4io.AVC1Desc) (av.CodecData, string, string, error) {
+	if d == nil || d.Conf == nil || len(d.Conf.Data) == 0 {
+		return nil, "avc1", "video", report.Errorf(report.WarnParamSetsMissing, "avcC")
+	}
+	cd, err := h264parser.NewCodecDataFromAVCDecoderConfRecord(d.Conf.Data)
+	if err != nil {
+		return nil, "avc1", "video", err
+	}
+	return cd, "avc1", "video", nil
+}
+
+func hevcCodec(d *mp4io.HV1Desc) (av.CodecData, string, string, error) {
+	if d == nil || d.Conf == nil || len(d.Conf.Data) == 0 {
+		return nil, "hvc1", "video", report.Errorf(report.WarnParamSetsMissing, "hvcC")
+	}
+	cd, err := h265parser.NewCodecDataFromAVCDecoderConfRecord(d.Conf.Data)
+	if err != nil {
+		return nil, "hvc1", "video", err
+	}
+	return cd, "hvc1", "video", nil
+}
+
+func aacCodec(d *mp4io.MP4ADesc) (av.CodecData, string, string, error) {
+	if d == nil || d.Conf == nil || len(d.Conf.DecConfig) == 0 {
+		return nil, "mp4a", "audio", report.Errorf(report.WarnAACConfigMissing, "esds")
+	}
+	cfg, err := aacparser.ParseMPEG4AudioConfigBytes(d.Conf.DecConfig)
+	if err != nil {
+		return nil, "mp4a", "audio", err
+	}
+	cd, err := aacparser.NewCodecDataFromMPEG4AudioConfig(cfg)
+	if err != nil {
+		return nil, "mp4a", "audio", err
+	}
+	return cd, "mp4a", "audio", nil
+}
+
+func tagString(t mp4io.Tag) string {
+	b := [4]byte{byte(t >> 24), byte(t >> 16), byte(t >> 8), byte(t)}
+	return string(b[:])
+}
+
+func trakNodes(moov *boxtree.Node) []*boxtree.Node {
+	if moov == nil {
+		return nil
+	}
+	var out []*boxtree.Node
+	for _, c := range moov.Children {
+		if string(c.FourCC[:]) == "trak" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func findFour(n *boxtree.Node, want string) *boxtree.Node {
+	if n == nil {
+		return nil
+	}
+	if string(n.FourCC[:]) == want {
+		return n
+	}
+	for _, c := range n.Children {
+		if x := findFour(c, want); x != nil {
+			return x
+		}
+	}
+	return nil
+}
+
+func readExact(r io.ReaderAt, off, n int64) ([]byte, error) {
+	if n <= 0 || n > 32<<20 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	b := make([]byte, n)
+	got, err := r.ReadAt(b, off)
+	if int64(got) < n {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return b, nil
+}
+
+func hasBox(b []byte, typ string) bool {
+	_, ok := boxPayload(b, typ)
+	return ok
+}
+
+func frmaPayload(b []byte) string {
+	p, ok := boxPayload(b, "frma")
+	if !ok || len(p) < 4 {
+		return ""
+	}
+	return string(p[:4])
+}
+
+func boxPayload(b []byte, typ string) ([]byte, bool) {
+	for i := 0; i+8 <= len(b); i++ {
+		if string(b[i+4:i+8]) != typ {
+			continue
+		}
+		sz := int(binary.BigEndian.Uint32(b[i:]))
+		if sz < 8 || i+sz > len(b) {
+			continue
+		}
+		return b[i+8 : i+sz], true
+	}
+	return nil, false
+}

@@ -1,0 +1,231 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHealthz(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	res := get(srv, "/healthz")
+	if res.Code != 200 || strings.TrimSpace(res.Body.String()) != "ok" {
+		t.Fatalf("health %d %q", res.Code, res.Body.String())
+	}
+}
+
+func TestMeta(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 99, AllowLocalPath: false})
+	res := get(srv, "/v1/meta")
+	if res.Code != 200 {
+		t.Fatal(res.Code)
+	}
+	var body struct {
+		Shell          string `json:"shell"`
+		AllowLocalPath bool   `json:"allow_local_path"`
+		MaxBytes       int64  `json:"max_bytes"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Shell != "server" || body.AllowLocalPath || body.MaxBytes != 99 {
+		t.Fatalf("%#v", body)
+	}
+}
+
+func TestPostNotMP4(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	res := postFile(t, srv, "note.txt", []byte("hello"))
+	if res.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status %d body %s", res.Code, res.Body.String())
+	}
+	if code := errCode(t, res); code != "not_mp4" {
+		t.Fatalf("code %s", code)
+	}
+}
+
+func TestLocalPathDisabled(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20, AllowLocalPath: false})
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(`{"local_path":"/etc/passwd"}`))
+	req.Header.Set("Content-Type", "application/json")
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest || errCode(t, res) != "local_path_disabled" {
+		t.Fatalf("status %d body %s", res.Code, res.Body.String())
+	}
+}
+
+func TestTooLarge(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 32})
+	body := bytes.Repeat([]byte("x"), 200)
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusRequestEntityTooLarge || errCode(t, res) != "too_large" {
+		t.Fatalf("status %d body %s", res.Code, res.Body.String())
+	}
+}
+
+func TestPage(t *testing.T) {
+	root := moduleRoot(t)
+	a, err := os.ReadFile(filepath.Join(root, "web", "ui", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "internal", "httpapi", "web", "ui", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Fatal("ui copies differ")
+	}
+	if !bytes.Contains(a, []byte("Обзор")) || bytes.Contains(a, []byte("восстановлено полностью")) {
+		t.Fatalf("page %s", a)
+	}
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	res := get(srv, "/")
+	if res.Code != 200 || !bytes.Contains(res.Body.Bytes(), []byte("Обзор")) {
+		t.Fatalf("served %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestJobSurvivesRequestEnd(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	seed, err := os.ReadFile(filepath.Join(moduleRoot(t), "testdata", "seed", "minimal.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := postFile(t, srv, "clip.mp4", seed)
+	if res.Code != http.StatusAccepted {
+		t.Fatalf("status %d %s", res.Code, res.Body.String())
+	}
+	var created struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Status != "queued" || !strings.HasPrefix(created.ID, "job_") {
+		t.Fatalf("%#v", created)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	var status string
+	for time.Now().Before(deadline) {
+		got := get(srv, "/v1/jobs/"+created.ID)
+		if got.Code != 200 {
+			t.Fatalf("get %d %s", got.Code, got.Body.String())
+		}
+		var body struct {
+			Status string `json:"status"`
+			Error  *struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(got.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		status = body.Status
+		if status == "succeeded" {
+			break
+		}
+		if status == "failed" {
+			t.Fatalf("failed %#v", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status != "succeeded" {
+		t.Fatalf("status %s", status)
+	}
+	out := get(srv, "/v1/jobs/"+created.ID+"/output")
+	if out.Code != 200 {
+		t.Fatalf("output %d %s", out.Code, out.Body.String())
+	}
+	if out.Header().Get("Content-Type") != "video/mp4" && !strings.Contains(out.Header().Get("Content-Type"), "video/mp4") {
+		t.Fatalf("type %s", out.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(out.Header().Get("Content-Disposition"), "clip.recovered.mp4") {
+		t.Fatalf("disposition %s", out.Header().Get("Content-Disposition"))
+	}
+}
+
+func newTest(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	cfg.Dir = t.TempDir()
+	if cfg.Workers == 0 {
+		cfg.Workers = 1
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func get(srv *Server, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	return res
+}
+
+func postFile(t *testing.T, srv *Server, name string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreateFormFile("file", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", &buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	return res
+}
+
+func errCode(t *testing.T, res *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return body.Error.Code
+}
+
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("go.mod not found")
+		}
+		dir = parent
+	}
+}
