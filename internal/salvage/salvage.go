@@ -71,6 +71,11 @@ func (c *collector) warn(code string, detail string) {
 }
 
 func (c *collector) collect() {
+	if c.hasPSSH() {
+		c.warn(report.WarnEncrypted, "pssh")
+		c.out.EncryptedOnly = true
+		return
+	}
 	if len(c.tree.Moof) > 0 {
 		c.warn(report.WarnFragmentedFlattened, "")
 	}
@@ -93,6 +98,33 @@ func (c *collector) collect() {
 	if c.tree.Movie == nil {
 		c.scanElementary()
 	}
+}
+
+func (c *collector) hasPSSH() bool {
+	if c.tree == nil {
+		return false
+	}
+	var walk func(*boxtree.Node) bool
+	walk = func(n *boxtree.Node) bool {
+		if n == nil {
+			return false
+		}
+		if string(n.FourCC[:]) == "pssh" {
+			return true
+		}
+		for _, ch := range n.Children {
+			if walk(ch) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range c.tree.Root {
+		if walk(n) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *collector) parsedFrags() int {

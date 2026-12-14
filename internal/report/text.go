@@ -7,32 +7,33 @@ import (
 )
 
 // Format is the human text for the CLI and the page.
-// It says «Сохранено» or «Сохранено частично» and never claims a full restore.
+// The heading is Saved, or Saved in part when the file is cut or the
+// duration was estimated. It does not say the file was fully restored.
 func Format(rep Report) string {
 	var b strings.Builder
 	if rep.Truncated || rep.DurationEstimated {
-		b.WriteString("Сохранено частично\n")
+		b.WriteString("Saved in part\n")
 	} else {
-		b.WriteString("Сохранено\n")
+		b.WriteString("Saved\n")
 	}
-	fmt.Fprintf(&b, "сохранено %s МБ из %s МБ входного файла\n", mega(rep.BytesKept), mega(rep.InputBytes))
+	fmt.Fprintf(&b, "kept %s MB of %s MB from the input file\n", mega(rep.BytesKept), mega(rep.InputBytes))
 	if rep.DurationEstimated {
-		fmt.Fprintf(&b, "длительность около %s\n", Clock(rep.DurationEstimateMs))
+		fmt.Fprintf(&b, "duration about %s\n", Clock(rep.DurationEstimateMs))
 	} else {
-		fmt.Fprintf(&b, "длительность %s\n", Clock(rep.DurationEstimateMs))
+		fmt.Fprintf(&b, "duration %s\n", Clock(rep.DurationEstimateMs))
 	}
 	if len(rep.Tracks) > 0 {
-		b.WriteString("дорожки: ")
+		b.WriteString("tracks: ")
 		for i, tr := range rep.Tracks {
 			if i > 0 {
 				b.WriteString("; ")
 			}
-			fmt.Fprintf(&b, "%s %s, сэмплов %d, отброшено %d", tr.Kind, tr.Codec, tr.SamplesKept, tr.SamplesDropped)
+			fmt.Fprintf(&b, "%s %s, samples %d, dropped %d", tr.Kind, tr.Codec, tr.SamplesKept, tr.SamplesDropped)
 		}
 		b.WriteByte('\n')
 	}
 	for _, w := range rep.Warnings {
-		fmt.Fprintf(&b, "предупреждение: %s\n", w.Code)
+		fmt.Fprintf(&b, "warning: %s\n", w.Code)
 	}
 	return b.String()
 }

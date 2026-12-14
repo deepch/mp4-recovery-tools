@@ -20,42 +20,37 @@ func TestFormatNeverClaimsFullRestore(t *testing.T) {
 		Warnings: []Warning{{Code: WarnTruncatedMdat, Offset: 28000000}, {Code: WarnSampleOutOfRange}},
 	}
 	text := Format(rep)
-	if strings.Contains(text, "полностью") {
-		t.Fatalf("text claims a full restore:\n%s", text)
+	want := "" +
+		"Saved in part\n" +
+		"kept 12.4 MB of 40.0 MB from the input file\n" +
+		"duration 00:01:12\n" +
+		"tracks: video avc1, samples 1800, dropped 40; audio mp4a, samples 3400, dropped 12\n" +
+		"warning: truncated_mdat\n" +
+		"warning: sample_out_of_range\n"
+	if text != want {
+		t.Fatalf("text:\n%s", text)
 	}
-	if !strings.Contains(text, "Сохранено частично") {
-		t.Fatalf("missing partial heading:\n%s", text)
-	}
-	if strings.Contains(text, "около") {
-		t.Fatalf("около is only for duration_estimated:\n%s", text)
-	}
-	if !strings.Contains(text, "сохранено 12.4 МБ из 40.0 МБ входного файла") {
-		t.Fatalf("byte line:\n%s", text)
-	}
-	if !strings.Contains(text, "длительность 00:01:12") {
-		t.Fatalf("clock:\n%s", text)
-	}
-	if !strings.Contains(text, "video avc1, сэмплов 1800, отброшено 40; audio mp4a, сэмплов 3400, отброшено 12") {
-		t.Fatalf("tracks:\n%s", text)
+	if strings.Contains(text, "fully restored") || strings.Contains(text, "about") {
+		t.Fatalf("text:\n%s", text)
 	}
 }
 
 func TestFormatEstimatedSaysAbout(t *testing.T) {
 	text := Format(Report{DurationEstimated: true, DurationEstimateMs: 1500})
-	if !strings.Contains(text, "Сохранено частично") || !strings.Contains(text, "длительность около 00:00:01") {
+	if !strings.Contains(text, "Saved in part") || !strings.Contains(text, "duration about 00:00:01") {
 		t.Fatal(text)
 	}
-	if strings.Contains(text, "полностью") {
+	if strings.Contains(text, "fully restored") {
 		t.Fatal(text)
 	}
 }
 
 func TestFormatCleanHeading(t *testing.T) {
 	text := Format(Report{})
-	if !strings.HasPrefix(text, "Сохранено\n") {
+	if !strings.HasPrefix(text, "Saved\n") {
 		t.Fatal(text)
 	}
-	if strings.Contains(text, "частично") || strings.Contains(text, "полностью") {
+	if strings.Contains(text, "in part") || strings.Contains(text, "fully restored") || strings.Contains(text, "about") {
 		t.Fatal(text)
 	}
 }

@@ -46,7 +46,7 @@ func TestRepairValid(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code %d stderr %s", code, stderr)
 	}
-	if !strings.Contains(stdout, "Сохранено") || strings.Contains(stdout, "полностью") {
+	if !strings.HasPrefix(stdout, "Saved\n") || strings.Contains(stdout, "fully restored") {
 		t.Fatalf("stdout %q", stdout)
 	}
 	st, err := os.Stat(out)
@@ -112,7 +112,7 @@ func TestReportStdoutIsJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code %d stderr %s", code, stderr)
 	}
-	if !strings.HasPrefix(strings.TrimSpace(stdout), "{") || strings.Contains(stdout, "Сохранено") {
+	if !strings.HasPrefix(strings.TrimSpace(stdout), "{") || strings.Contains(stdout, "Saved") {
 		t.Fatalf("stdout %q", stdout)
 	}
 }

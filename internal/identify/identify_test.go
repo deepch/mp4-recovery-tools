@@ -45,6 +45,17 @@ func TestShortFile(t *testing.T) {
 	}
 }
 
+func TestContentOffsetSkipsPrefix(t *testing.T) {
+	body := makeBox("ftyp", []byte("isom"))
+	if ContentOffset(bytes.NewReader(body), int64(len(body))) != 0 {
+		t.Fatal("a file that starts on ftyp has no prefix")
+	}
+	pref := append(bytes.Repeat([]byte{0xAA}, 512), body...)
+	if got := ContentOffset(bytes.NewReader(pref), int64(len(pref))); got != 512 {
+		t.Fatalf("prefix %d", got)
+	}
+}
+
 func TestFtypIsMP4(t *testing.T) {
 	data := makeBox("ftyp", []byte("isom"))
 	sn, err := SniffRead(bytes.NewReader(data), int64(len(data)))

@@ -268,6 +268,100 @@ func hugeFtyp(b []byte) []byte {
 	return out
 }
 
+func insertPSSH(b []byte) ([]byte, error) {
+	h, ok := findType(b, "moov")
+	if !ok {
+		return nil, errMissing("moov")
+	}
+	payload := make([]byte, 24)
+	for i := 0; i < 16; i++ {
+		payload[4+i] = 1
+	}
+	return insertAt(b, h.off+h.hdr, box("pssh", payload)), nil
+}
+
+func stcoToCo64(b []byte) ([]byte, error) {
+	out := append([]byte{}, b...)
+	var at []int
+	for _, h := range scanBoxes(out) {
+		if h.typ == "stco" {
+			at = append(at, h.off)
+		}
+	}
+	if len(at) < 2 {
+		return nil, errMissing("stco")
+	}
+	for i := len(at) - 1; i >= 0; i-- {
+		h, ok := boxAt(out, at[i], "stco")
+		if !ok {
+			return nil, errMissing("stco")
+		}
+		neu, err := co64Box(out, h)
+		if err != nil {
+			return nil, err
+		}
+		out = replaceRange(out, h.off, h.size, neu)
+	}
+	return out, nil
+}
+
+func boxAt(b []byte, off int, typ string) (hit, bool) {
+	for _, h := range scanBoxes(b) {
+		if h.off == off && h.typ == typ {
+			return h, true
+		}
+	}
+	return hit{}, false
+}
+
+func co64Box(b []byte, h hit) ([]byte, error) {
+	if h.size < 16 || h.off+h.size > len(b) {
+		return nil, errMissing("stco")
+	}
+	n := int(binary.BigEndian.Uint32(b[h.off+12:]))
+	if n < 0 || h.off+16+4*n > h.off+h.size {
+		return nil, errMissing("stco")
+	}
+	neu := make([]byte, 16+8*n)
+	binary.BigEndian.PutUint32(neu[0:], uint32(len(neu)))
+	copy(neu[4:], "co64")
+	copy(neu[8:16], b[h.off+8:h.off+16])
+	for i := 0; i < n; i++ {
+		v := binary.BigEndian.Uint32(b[h.off+16+4*i:])
+		binary.BigEndian.PutUint64(neu[16+8*i:], uint64(v))
+	}
+	return neu, nil
+}
+
+func replaceRange(b []byte, off, oldLen int, neu []byte) []byte {
+	delta := len(neu) - oldLen
+	if delta != 0 {
+		for _, h := range scanBoxes(b) {
+			if h.off >= off || off >= h.off+h.size {
+				continue
+			}
+			if h.hdr == 16 {
+				v := binary.BigEndian.Uint64(b[h.off+8:])
+				binary.BigEndian.PutUint64(b[h.off+8:], v+uint64(delta))
+				continue
+			}
+			v := binary.BigEndian.Uint32(b[h.off:])
+			if v == 0 || v == 1 {
+				continue
+			}
+			binary.BigEndian.PutUint32(b[h.off:], v+uint32(delta))
+		}
+	}
+	out := make([]byte, 0, len(b)+delta)
+	out = append(out, b[:off]...)
+	out = append(out, neu...)
+	out = append(out, b[off+oldLen:]...)
+	if delta != 0 {
+		addAbs(out, int64(off+oldLen), int64(delta))
+	}
+	return out
+}
+
 func stcoPastEOF(b []byte) ([]byte, error) {
 	out := append([]byte{}, b...)
 	found := 0

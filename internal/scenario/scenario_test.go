@@ -69,6 +69,13 @@ func scenarios(seed []byte) []scenario {
 		{"encrypted", func(t *testing.T) { encrypted(t, seed) }},
 		{"unsupported-av1", func(t *testing.T) { unsupportedAV1(t, seed) }},
 		{"size-one-mdat", func(t *testing.T) { sizeOne(t, seed) }},
+		{"ftyp-shifted", func(t *testing.T) { ftypShifted(t, seed) }},
+		{"mdat-no-index", func(t *testing.T) { moovMissing(t, seed) }},
+		{"box-size-past-eof", func(t *testing.T) { mdatTruncated(t, seed) }},
+		{"download-truncated", func(t *testing.T) { mdatTruncated(t, seed) }},
+		{"stco-bad", func(t *testing.T) { stcoOutOfRange(t, seed) }},
+		{"co64-bad", func(t *testing.T) { co64Offsets(t, seed) }},
+		{"encrypt-senc-pssh", func(t *testing.T) { encryptPSSH(t, seed) }},
 	}
 }
 
@@ -92,7 +99,7 @@ func validPassthrough(t *testing.T, seed []byte) {
 		t.Fatalf("duration %d estimated %v", rep.DurationEstimateMs, rep.DurationEstimated)
 	}
 	text := report.Format(rep)
-	if !strings.Contains(text, "Сохранено") || strings.Contains(text, "полностью") {
+	if !strings.HasPrefix(text, "Saved\n") || strings.Contains(text, "fully restored") {
 		t.Fatalf("text %q", text)
 	}
 	maybeProbe(t, seed, out)
@@ -117,11 +124,39 @@ func mdatTruncated(t *testing.T, seed []byte) {
 	}
 }
 
-func moovMissing(t *testing.T, seed []byte) {
-	// The table calls this OK. This seed stores SPS/PPS only in avcC and AAC
-	// config only in esds. The mdat has no start codes and no ADTS, so the
-	// honest result is nothing_kept rather than an empty avcC.
-	in, err := ftypPlusMdat(seed)
+func moovMissing(t *testing.T, _ []byte) {
+	in, err := ftypPlusMdat(readNamed(t, "inband.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInbandMoovGone(t, in)
+}
+
+func moovAtEndCut(t *testing.T, _ []byte) {
+	in, err := moovMovedThenCut(readNamed(t, "inband.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInbandMoovGone(t, in)
+}
+
+func assertInbandMoovGone(t *testing.T, in []byte) {
+	t.Helper()
+	rep, err, out := repairBytes(t, in)
+	if err != nil {
+		t.Fatalf("%v warnings %#v", err, rep.Warnings)
+	}
+	requireOK(t, rep, out, true, true)
+	if videoKept(rep) < 1 {
+		t.Fatalf("video samples %d warnings %#v", videoKept(rep), rep.Warnings)
+	}
+	if !report.Has(rep.Warnings, report.WarnMoovMissing) {
+		t.Fatalf("warnings %#v", rep.Warnings)
+	}
+}
+
+func TestMoovMissingWithoutInbandConfig(t *testing.T) {
+	in, err := ftypPlusMdat(readSeed(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,21 +168,6 @@ func moovMissing(t *testing.T, seed []byte) {
 		if !report.Has(rep.Warnings, c) {
 			t.Errorf("missing %s in %#v", c, rep.Warnings)
 		}
-	}
-}
-
-func moovAtEndCut(t *testing.T, seed []byte) {
-	// Cutting at the moved moov leaves ftyp+mdat, the same case as moov-missing.
-	in, err := moovMovedThenCut(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rep, err, out := repairBytes(t, in)
-	if codeOf(err) != report.ErrNothingKept || len(out) != 0 {
-		t.Fatalf("err %v out %d warnings %#v", err, len(out), rep.Warnings)
-	}
-	if !report.Has(rep.Warnings, report.WarnMoovMissing) {
-		t.Fatalf("warnings %#v", rep.Warnings)
 	}
 }
 
@@ -198,6 +218,60 @@ func stcoOutOfRange(t *testing.T, seed []byte) {
 	}
 	if videoKept(rep) < 1 || videoKept(rep) >= 10 {
 		t.Fatalf("video samples %d", videoKept(rep))
+	}
+}
+
+func ftypShifted(t *testing.T, seed []byte) {
+	in := append(bytes.Repeat([]byte{0xAA}, 512), seed...)
+	rep, err, out := repairBytes(t, in)
+	if err != nil {
+		t.Fatalf("%v warnings %#v", err, rep.Warnings)
+	}
+	requireOK(t, rep, out, false, false)
+	if videoKept(rep) < 10 {
+		t.Fatalf("video samples %d", videoKept(rep))
+	}
+	wantCodes(t, rep, []string{report.WarnResync}, true)
+	if len(out) < 8 || string(out[4:8]) != "ftyp" {
+		t.Fatal("prefix was copied")
+	}
+}
+
+func co64Offsets(t *testing.T, seed []byte) {
+	in, err := stcoToCo64(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findType(in, "co64"); !ok {
+		t.Fatal("input has no co64")
+	}
+	rep, err, out := repairBytes(t, in)
+	if err != nil {
+		t.Fatalf("%v warnings %#v", err, rep.Warnings)
+	}
+	requireOK(t, rep, out, false, false)
+	if videoKept(rep) < 10 {
+		t.Fatalf("video samples %d", videoKept(rep))
+	}
+	if _, ok := findType(out, "stco"); !ok {
+		t.Fatal("output has no stco")
+	}
+	if _, ok := findType(out, "co64"); ok {
+		t.Fatal("output kept co64")
+	}
+}
+
+func encryptPSSH(t *testing.T, seed []byte) {
+	in, err := insertPSSH(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err, out := repairBytes(t, in)
+	if codeOf(err) != report.ErrEncrypted || len(out) != 0 {
+		t.Fatalf("err %v out %d warnings %#v", err, len(out), rep.Warnings)
+	}
+	if !report.Has(rep.Warnings, report.WarnEncrypted) {
+		t.Fatalf("warnings %#v", rep.Warnings)
 	}
 }
 
@@ -312,7 +386,7 @@ func requireOK(t *testing.T, rep report.Report, out []byte, truncated, estimated
 		t.Fatal(err)
 	}
 	text := report.Format(rep)
-	if strings.Contains(text, "полностью") || strings.Contains(text, "восстановлено полностью") {
+	if strings.Contains(text, "fully restored") {
 		t.Fatalf("text %q", text)
 	}
 }
@@ -387,11 +461,27 @@ func codeOf(err error) string {
 
 func readSeed(t *testing.T) []byte {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(moduleRoot(t), "testdata", "seed", "minimal.mp4"))
+	return readNamed(t, "minimal.mp4")
+}
+
+func readNamed(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(moduleRoot(t), "testdata", "seed", name))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestInbandSeed(t *testing.T) {
+	got := readNamed(t, "inband.mp4")
+	want, err := BuildInband(readSeed(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("inband.mp4 %d bytes, builder %d bytes", len(got), len(want))
+	}
 }
 
 func moduleRoot(t *testing.T) string {
@@ -412,12 +502,25 @@ func moduleRoot(t *testing.T) string {
 	}
 }
 
-var headingID = regexp.MustCompile(`(?m)^##\s+([a-z][a-z0-9-]{0,40})\s*$`)
+var (
+	headingTick = regexp.MustCompile("(?m)^#{2,3}[ \\t]+`([a-z][a-z0-9-]{0,40})`")
+	headingBare = regexp.MustCompile(`(?m)^#{1,6}[ \t]+([a-z][a-z0-9-]{0,40})[ \t]*$`)
+)
 
 func catalogIDs(b []byte) []string {
+	seen := map[string]bool{}
 	var ids []string
-	for _, m := range headingID.FindAllSubmatch(b, -1) {
-		ids = append(ids, string(m[1]))
+	add := func(s string) {
+		if seen[s] {
+			return
+		}
+		seen[s] = true
+		ids = append(ids, s)
+	}
+	for _, re := range []*regexp.Regexp{headingTick, headingBare} {
+		for _, m := range re.FindAllSubmatch(b, -1) {
+			add(string(m[1]))
+		}
 	}
 	return ids
 }

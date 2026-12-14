@@ -199,3 +199,70 @@ func foreign(b []byte) bool {
 	}
 	return false
 }
+
+// ContentOffset is where the first top-level box starts.
+// A file that already starts on a known box returns 0.
+// Bytes before a later ftyp, moov, moof, or mdat are a prefix.
+func ContentOffset(r io.ReaderAt, size int64) int64 {
+	if r == nil || size < 8 {
+		return 0
+	}
+	headN := int64(16)
+	if headN > size {
+		headN = size
+	}
+	head := make([]byte, headN)
+	got, _ := r.ReadAt(head, 0)
+	if got >= 8 && knownTop(head[:got]) {
+		return 0
+	}
+	n := size
+	if n > sniffLimit {
+		n = sniffLimit
+	}
+	buf := make([]byte, n)
+	got, _ = r.ReadAt(buf, 0)
+	if got < 8 {
+		return 0
+	}
+	buf = buf[:got]
+	for off := 1; off+8 <= len(buf); off++ {
+		if boxStart(buf, off, size) {
+			return int64(off)
+		}
+	}
+	return 0
+}
+
+func knownTop(b []byte) bool {
+	h, ok := peek(b)
+	if !ok {
+		return false
+	}
+	_, ok = topLevel[h.four]
+	return ok
+}
+
+func boxStart(buf []byte, off int, fileSize int64) bool {
+	h, ok := peek(buf[off:])
+	if !ok || h.size < int64(h.hdrLen) {
+		return false
+	}
+	switch string(h.four[:]) {
+	case "ftyp", "styp", "moov", "moof", "mdat":
+	default:
+		return false
+	}
+	end := int64(off) + h.size
+	if end == fileSize {
+		return true
+	}
+	if end > fileSize || end < 0 {
+		return false
+	}
+	if end > int64(len(buf)) {
+		return true
+	}
+	_, ok = peek(buf[end:])
+	return ok
+}

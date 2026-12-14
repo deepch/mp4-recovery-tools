@@ -87,12 +87,12 @@ func TestPage(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Fatal("ui copies differ")
 	}
-	if !bytes.Contains(a, []byte("Обзор")) || bytes.Contains(a, []byte("восстановлено полностью")) {
+	if !bytes.Contains(a, []byte("Browse")) || bytes.Contains(a, []byte("fully restored")) {
 		t.Fatalf("page %s", a)
 	}
 	srv := newTest(t, Config{MaxBytes: 1 << 20})
 	res := get(srv, "/")
-	if res.Code != 200 || !bytes.Contains(res.Body.Bytes(), []byte("Обзор")) {
+	if res.Code != 200 || !bytes.Contains(res.Body.Bytes(), []byte("Browse")) {
 		t.Fatalf("served %d %s", res.Code, res.Body.String())
 	}
 }

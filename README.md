@@ -26,12 +26,12 @@ The repository is up. Architecture, the repair-scenario catalog, the library not
 
 License: MIT.
 
-## Команды
+## Commands
 
-`mp4recover repair broken.mp4 -o fixed.mp4` собирает новый прогрессивный MP4. Текст идёт в stdout. `--report report.json` дополнительно пишет JSON, а `--report -` пишет только JSON в stdout.
+`mp4recover repair broken.mp4 -o fixed.mp4` builds a new progressive MP4. Text goes to stdout. `--report report.json` also writes JSON, and `--report -` writes only JSON to stdout.
 
-`mp4recover probe broken.mp4` печатает kind и предупреждения и не создаёт файл.
+`mp4recover probe broken.mp4` prints the kind and the warnings and does not create a file.
 
-`mp4recover version` печатает версию.
+`mp4recover version` prints the version.
 
-Сервис запускается как `mp4recover-svc` и слушает `MP4RECOVER_ADDR` (по умолчанию `:8080`).
+The service starts as `mp4recover-svc` and listens on `MP4RECOVER_ADDR` (default `:8080`).

@@ -41,11 +41,24 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		wipe(dst)
 		return rep, asCode(err, report.ErrNotMP4)
 	}
-	tree, err := boxtree.Walk(in.R, in.Size, boxtree.Options{ScanLimit: in.ScanLimit})
+	origSize := in.Size
+	r := in.R
+	size := in.Size
+	off := identify.ContentOffset(in.R, in.Size)
+	if off > 0 && off < in.Size-8 {
+		r = io.NewSectionReader(in.R, off, in.Size-off)
+		size = in.Size - off
+	} else {
+		off = 0
+	}
+	tree, err := boxtree.Walk(r, size, boxtree.Options{ScanLimit: shiftedLimit(in.ScanLimit, off)})
 	if err != nil {
 		wipe(dst)
 		rep.Warnings = dedupe(warningsOf(tree))
 		return rep, err
+	}
+	if off > 0 {
+		tree.Warnings = append(tree.Warnings, report.Warning{Code: report.WarnResync, Offset: off})
 	}
 	if err := ctx.Err(); err != nil {
 		wipe(dst)
@@ -53,9 +66,9 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		rep.Truncated = true
 		return rep, report.Errorf(report.ErrCanceled, "canceled")
 	}
-	media := salvage.Collect(in.R, in.Size, tree)
-	built := rebuild.Apply(media, tree, in.Size)
-	rep = fill(in.Size, tree, built)
+	media := salvage.Collect(r, size, tree)
+	built := rebuild.Apply(media, tree, size)
+	rep = fill(origSize, tree, built)
 	if samples(built.Media) == 0 {
 		wipe(dst)
 		if built.Media.EncryptedOnly {
@@ -105,6 +118,16 @@ func fill(input int64, tree *boxtree.Tree, built rebuild.Result) report.Report {
 		}
 	}
 	return rep
+}
+
+func shiftedLimit(limit, off int64) int64 {
+	if limit <= 0 {
+		return 0
+	}
+	if limit <= off {
+		return 1
+	}
+	return limit - off
 }
 
 func warningsOf(tree *boxtree.Tree) []report.Warning {
