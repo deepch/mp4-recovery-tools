@@ -27,7 +27,7 @@
       <h2 class="prompt" id="idle-title">No file selected</h2>
       <p class="explain">It broke during recording, download, or copy. Choose a file.</p>
       <div class="actions">
-        <label class="btn btn-primary">
+        <label class="btn btn-primary" id="browse">
           Browse
           <input id="file" type="file">
         </label>
@@ -108,6 +108,8 @@
       var active = 0;
       var timer = 0;
       var lock = false;
+      var desktop = false;
+      var currentID = "";
 
       function show(input) {
         input.checked = true;
@@ -132,6 +134,18 @@
         var s = total - m * 60;
         function pad(n) { return (n < 10 ? "0" : "") + n; }
         return pad(h) + ":" + pad(m) + ":" + pad(s);
+      }
+
+      function baseName(path) {
+        var parts = String(path || "").split(/[/\\]/);
+        var name = parts[parts.length - 1];
+        return name || "upload.mp4";
+      }
+
+      function dialog() {
+        var bridge = window.go;
+        if (!bridge || !bridge.main || !bridge.main.App) return null;
+        return bridge.main.App;
       }
 
       function recoveredName(name) {
@@ -212,7 +226,12 @@
         }
         document.getElementById("warning-box").hidden = warnings.length === 0;
         document.getElementById("clear-note").hidden = partial || dropped !== 0 || warnings.length !== 0;
-        download.href = "/v1/jobs/" + encodeURIComponent(job.id) + "/output";
+        currentID = job.id || "";
+        if (desktop) {
+          download.removeAttribute("href");
+        } else {
+          download.href = "/v1/jobs/" + encodeURIComponent(job.id) + "/output";
+        }
         show(done);
       }
 
@@ -248,52 +267,147 @@
         });
       }
 
-      function start(file) {
-        if (!file) return;
-        if (lock) return;
+      function readBody(res) {
+        return res.text().then(function (text) {
+          var body = {};
+          if (text) {
+            try { body = JSON.parse(text); } catch (e) { body = {}; }
+          }
+          return { status: res.status, body: body };
+        }, function () {
+          return { status: res.status, body: {} };
+        });
+      }
+
+      function begin(name, sizeText) {
+        if (lock) return 0;
         lock = true;
         setTimeout(function () { lock = false; }, 0);
         active += 1;
         var generation = active;
         clearTimeout(timer);
         download.removeAttribute("href");
-        document.getElementById("work-file").textContent = file.name || "upload.mp4";
-        document.getElementById("work-size").textContent = bytes(file.size || 0);
+        document.getElementById("work-file").textContent = name || "upload.mp4";
+        document.getElementById("work-size").textContent = sizeText;
         show(working);
+        return generation;
+      }
+
+      function handleCreated(generation, got) {
+        if (generation !== active) return;
+        var body = got.body || {};
+        if (got.status === 202 && body.id) {
+          poll(body.id, generation);
+          return;
+        }
+        var err = body.error || {};
+        showFailure(err.code, err.message);
+      }
+
+      function start(file) {
+        if (!file || desktop) return;
+        var generation = begin(file.name || "upload.mp4", bytes(file.size || 0));
+        if (!generation) return;
         var fd = new FormData();
         fd.append("file", file, file.name || "upload.mp4");
-        fetch("/v1/jobs", { method: "POST", body: fd }).then(function (res) {
-          return res.json().then(function (body) {
-            return { status: res.status, body: body };
-          }, function () {
-            return { status: res.status, body: {} };
-          });
-        }).then(function (got) {
-          if (generation !== active) return;
-          var body = got.body || {};
-          if (got.status === 202 && body.id) {
-            poll(body.id, generation);
-            return;
-          }
-          var err = body.error || {};
-          showFailure(err.code, err.message);
+        fetch("/v1/jobs", { method: "POST", body: fd }).then(readBody).then(function (got) {
+          handleCreated(generation, got);
         }).catch(function () {
           if (generation !== active) return;
           showFailure("", "The file was not sent.");
         });
       }
 
+      function startPath(path) {
+        if (!path) return;
+        var generation = begin(baseName(path), "");
+        if (!generation) return;
+        fetch("/v1/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ local_path: path })
+        }).then(readBody).then(function (got) {
+          handleCreated(generation, got);
+        }).catch(function () {
+          if (generation !== active) return;
+          showFailure("", "The file was not sent.");
+        });
+      }
+
+      function openDesktop(event) {
+        if (!desktop) return;
+        event.preventDefault();
+        var app = dialog();
+        if (!app || !app.OpenFile) {
+          showFailure("", "The file dialog is not available.");
+          return;
+        }
+        app.OpenFile().then(function (path) {
+          if (path) startPath(path);
+        }).catch(function () {
+          showFailure("", "The file dialog is not available.");
+        });
+      }
+
+      function saveDesktop(event) {
+        if (!desktop) return;
+        event.preventDefault();
+        var app = dialog();
+        if (!app || !app.SaveFile || !currentID) {
+          showFailure("", "The file dialog is not available.");
+          return;
+        }
+        var suggested = document.getElementById("done-file").textContent || "recovered.mp4";
+        app.SaveFile(suggested).then(function (path) {
+          if (!path) return;
+          fetch("/v1/jobs/" + encodeURIComponent(currentID) + "/save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ local_path: path })
+          }).then(function (res) {
+            if (res.status === 204) return null;
+            return readBody(res);
+          }).then(function (got) {
+            if (!got) return;
+            var err = (got.body && got.body.error) || {};
+            showFailure(err.code, err.message);
+          }).catch(function () {
+            showFailure("", "The file was not saved.");
+          });
+        }).catch(function () {
+          showFailure("", "The file dialog is not available.");
+        });
+      }
+
       function reset() {
         active += 1;
         clearTimeout(timer);
+        currentID = "";
         fileInput.value = "";
         download.removeAttribute("href");
         show(idle);
       }
 
       fileInput.addEventListener("change", function () {
+        if (desktop) return;
         var chosen = fileInput.files && fileInput.files[0];
         if (chosen) start(chosen);
+      });
+
+      document.getElementById("browse").addEventListener("click", openDesktop);
+      download.addEventListener("click", saveDesktop);
+
+      fileInput.disabled = true;
+      fetch("/v1/meta").then(function (res) {
+        return res.json();
+      }).then(function (body) {
+        desktop = !!(body && body.shell === "desktop");
+        fileInput.hidden = desktop;
+        fileInput.disabled = desktop;
+      }).catch(function () {
+        desktop = false;
+        fileInput.hidden = false;
+        fileInput.disabled = false;
       });
 
       window.addEventListener("dragover", function (event) {
@@ -302,7 +416,7 @@
       window.addEventListener("drop", function (event) {
         event.preventDefault();
         var dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
-        if (dropped && event.target !== fileInput) start(dropped);
+        if (dropped && !desktop && event.target !== fileInput) start(dropped);
       });
 
       document.getElementById("another").addEventListener("click", reset);
