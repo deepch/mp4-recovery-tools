@@ -79,7 +79,11 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		if built.Media.EncryptedOnly {
 			return rep, report.Errorf(report.ErrEncrypted, "no playable track remains")
 		}
-		return rep, report.Errorf(report.ErrNothingKept, "nothing playable remains")
+		msg := built.Media.Refusal
+		if msg == "" {
+			msg = "nothing playable remains"
+		}
+		return rep, report.Errorf(report.ErrNothingKept, "%s", msg)
 	}
 	if err := ctx.Err(); err != nil {
 		wipe(dst)

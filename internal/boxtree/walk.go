@@ -295,27 +295,49 @@ func (t *Tree) parseTyped(r io.ReaderAt) error {
 	t.chooseMoov(r)
 	for _, n := range t.Moof {
 		fr := Frag{Node: n}
-		if complete(n) {
-			b, err := readSpan(r, n.Offset, n.Actual)
-			if err != nil {
-				fr.Err = err
-				t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnFragmentTruncated, Offset: n.Offset})
-			} else {
-				mf := &mp4io.MovieFrag{}
-				if _, err := mf.Unmarshal(b, int(n.Offset)); err != nil {
-					fr.Err = err
-					t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnFragmentTruncated, Offset: n.Offset})
-				} else {
-					fr.Movie = mf
-				}
-			}
-		} else {
+		if !complete(n) {
 			fr.Err = report.Errorf(report.WarnFragmentTruncated, "incomplete moof")
-			t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnFragmentTruncated, Offset: n.Offset})
+			t.warnFrag(n, fmt.Sprintf("fragment %d cut_offset %d", moofSeq(r, n), n.Offset+n.Actual))
+			t.Frags = append(t.Frags, fr)
+			continue
+		}
+		b, err := readSpan(r, n.Offset, n.Actual)
+		if err != nil {
+			fr.Err = err
+			t.warnFrag(n, fmt.Sprintf("fragment %d cut_offset %d", moofSeq(r, n), n.Offset+n.Actual))
+			t.Frags = append(t.Frags, fr)
+			continue
+		}
+		clamped := clampMoof(b)
+		mf, err := unmarshalMoof(b, int(n.Offset))
+		if err != nil {
+			fr.Err = err
+			detail := fmt.Sprintf("fragment %d cut_offset %d", mfhdSeq(b), n.Offset+n.Actual)
+			if clamped {
+				detail = fmt.Sprintf("fragment %d sample_count", mfhdSeq(b))
+			}
+			t.warnFrag(n, detail)
+		} else {
+			fr.Movie = mf
+			if clamped {
+				seq := mfhdSeq(b)
+				if mf.Header != nil {
+					seq = mf.Header.Seqnum
+				}
+				t.warnFrag(n, fmt.Sprintf("fragment %d sample_count", seq))
+			}
 		}
 		t.Frags = append(t.Frags, fr)
 	}
 	return nil
+}
+
+func (t *Tree) warnFrag(n *Node, detail string) {
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnFragmentTruncated,
+		Offset: n.Offset,
+		Detail: detail,
+	})
 }
 
 func complete(n *Node) bool {

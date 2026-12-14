@@ -112,6 +112,76 @@ func fragment(seq uint32, video, audio []salvage.Sample) ([]byte, []byte, error)
 	return mb, mdat, nil
 }
 
+// fragmentedFile is a complete init plus two moof+mdat pairs.
+// withMFRA appends an empty mfra after the last mdat.
+func fragmentedFile(seed []byte, withMFRA bool) ([]byte, error) {
+	tree, err := boxtree.Walk(bytes.NewReader(seed), int64(len(seed)), boxtree.Options{})
+	if err != nil {
+		return nil, err
+	}
+	if tree.Movie == nil {
+		return nil, errMissing("movie")
+	}
+	media := salvage.Collect(bytes.NewReader(seed), int64(len(seed)), tree)
+	if len(media.Tracks) < 2 {
+		return nil, errMissing("tracks")
+	}
+	video := media.Tracks[0].Samples
+	audio := media.Tracks[1].Samples
+	if len(video) < 6 || len(audio) < 21 {
+		return nil, errMissing("samples")
+	}
+	moov, err := strippedMoov(tree.Movie)
+	if err != nil {
+		return nil, err
+	}
+	moov, err = withMvex(moov)
+	if err != nil {
+		return nil, err
+	}
+	ftyp := boxSlice(seed, "ftyp")
+	if ftyp == nil {
+		return nil, errMissing("ftyp")
+	}
+	moof1, mdat1, err := fragment(1, video[:5], audio[:20])
+	if err != nil {
+		return nil, err
+	}
+	moof2, mdat2, err := fragment(2, video[5:], audio[20:])
+	if err != nil {
+		return nil, err
+	}
+	var file []byte
+	file = append(file, ftyp...)
+	file = append(file, moov...)
+	file = append(file, moof1...)
+	file = append(file, mdat1...)
+	file = append(file, moof2...)
+	file = append(file, mdat2...)
+	if withMFRA {
+		file = append(file, box("mfra", nil)...)
+	}
+	return file, nil
+}
+
+func withMvex(moov []byte) ([]byte, error) {
+	h, ok := findType(moov, "mvhd")
+	if !ok {
+		return nil, errMissing("mvhd")
+	}
+	return insertGap(moov, h.off+h.size, mvexBox()), nil
+}
+
+func mvexBox() []byte {
+	mx := &mp4io.MovieExtend{Tracks: []*mp4io.TrackExtend{
+		{TrackId: 1, DefaultSampleDescIdx: 1},
+		{TrackId: 2, DefaultSampleDescIdx: 1},
+	}}
+	b := make([]byte, mx.Len())
+	mx.Marshal(b)
+	return b
+}
+
 func traf(samples []salvage.Sample) *mp4io.TrackFrag {
 	entries := make([]mp4io.TrackFragRunEntry, len(samples))
 	for i, s := range samples {

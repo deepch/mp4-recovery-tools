@@ -48,11 +48,13 @@ type Track struct {
 }
 
 // Media is the salvage result. EncryptedOnly is set when every track was encrypted.
-// UUIDs are top-level uuid boxes that do not overlap mdat, kept byte for byte.
+// Refusal is the reason when no sample was kept. UUIDs are top-level uuid
+// boxes that do not overlap mdat, kept byte for byte.
 type Media struct {
 	Tracks        []Track
 	Warnings      []report.Warning
 	EncryptedOnly bool
+	Refusal       string
 	UUIDs         [][]byte
 }
 
@@ -91,9 +93,6 @@ func (c *collector) collect() {
 		c.out.EncryptedOnly = true
 		return
 	}
-	if len(c.tree.Moof) > 0 {
-		c.warn(report.WarnFragmentedFlattened, "")
-	}
 	if c.tree.Movie != nil && !c.tablesEmpty() && c.parsedFrags() == 0 {
 		c.fromMovie()
 		return
@@ -102,6 +101,9 @@ func (c *collector) collect() {
 		c.fromMovieHeaders()
 		c.fromFragments()
 		c.dropEmpty()
+		if len(c.out.Tracks) == 0 && c.out.Refusal == "" {
+			c.out.Refusal = "the file has only a fragment header, no media"
+		}
 		return
 	}
 	if c.tree.Movie != nil {
@@ -169,6 +171,8 @@ func (c *collector) fromMovie() {
 	traks := trakNodes(c.tree.Moov)
 	enc := 0
 	seen := 0
+	external := 0
+	empty := 0
 	for i, tr := range c.tree.Movie.Tracks {
 		seen++
 		var node *boxtree.Node
@@ -185,12 +189,18 @@ func (c *collector) fromMovie() {
 			continue
 		}
 		if info.external {
-			c.warn(report.WarnExternalData, info.detail)
+			external++
+			c.warn(report.WarnExternalData, "samples live in another file")
 			continue
 		}
 		if info.unsupported {
 			c.warn(report.WarnCodecUnsupported, info.detail)
 			c.removed(info.kind)
+			continue
+		}
+		if n, known := c.sampleCount(tr, node); known && n == 0 {
+			empty++
+			c.warn(report.WarnTrackRemoved, trackNote(tr))
 			continue
 		}
 		samples, dropped, inconsistent, writeCtts := c.tableSamples(tr, node, info)
@@ -201,13 +211,23 @@ func (c *collector) fromMovie() {
 			c.warn(report.WarnSampleOutOfRange, info.fourcc)
 		}
 		if info.recoverAVCC {
-			cd, ok := avcFromSamples(samples)
-			if !ok {
+			cd, built := avcFromSamples(samples)
+			if !built {
 				c.warn(report.WarnParamSetsMissing, "avcC")
 				continue
 			}
 			info.codec = cd
 			c.warn(report.WarnAVCCBuilt, "avcC was built from the bitstream")
+		}
+		if info.recoverHVCC {
+			cd, built := hevcFromSamples(samples)
+			if !built {
+				c.warn(report.WarnParamSetsMissing, "hvcC")
+				continue
+			}
+			info.codec = cd
+			info.fourcc = "hvc1"
+			c.warn(report.WarnHVCCBuilt, "hvcC was built from the bitstream")
 		}
 		if info.kind == "video" && len(samples) > 0 && !anyKey(samples) {
 			c.warn(report.WarnNoKeyframe, info.fourcc)
@@ -218,6 +238,7 @@ func (c *collector) fromMovie() {
 			c.removed(info.kind)
 			continue
 		}
+		c.noteEdit(tr, node, info.kind)
 		c.out.Tracks = append(c.out.Tracks, Track{
 			Kind:       info.kind,
 			Codec:      info.codec,
@@ -230,6 +251,12 @@ func (c *collector) fromMovie() {
 		})
 	}
 	c.out.EncryptedOnly = seen > 0 && enc == seen
+	if len(c.out.Tracks) == 0 && external > 0 && external+enc == seen {
+		c.out.Refusal = "samples live in another file"
+	}
+	if len(c.out.Tracks) == 0 && empty > 0 && empty+enc == seen {
+		c.out.Refusal = "the file has no samples"
+	}
 }
 
 // fromMovieHeaders records encryption and unsupported codecs when samples
@@ -255,7 +282,7 @@ func (c *collector) fromMovieHeaders() {
 			continue
 		}
 		if info.external {
-			c.warn(report.WarnExternalData, info.detail)
+			c.warn(report.WarnExternalData, "samples live in another file")
 			c.out.Tracks = append(c.out.Tracks, Track{})
 			continue
 		}
@@ -304,13 +331,14 @@ type entryInfo struct {
 	syncEntries []uint32
 	hasSync     bool
 	recoverAVCC bool
+	recoverHVCC bool
 }
 
 func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, bool) {
 	info := entryInfo{timescale: timescaleOf(tr), frameTicks: 1024}
-	if externalTrack(tr) {
+	if externalTrack(tr) || urlNamesFile(c.trakBytes(node)) {
 		info.external = true
-		info.detail = "dref"
+		info.detail = "samples live in another file"
 		return info, true
 	}
 	raw := c.trakBytes(node)
@@ -322,10 +350,14 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 	codec, fourcc, kind, err := codecOf(tr)
 	if err != nil {
 		var ce *report.CodeError
-		if errors.As(err, &ce) && ce.Code == report.WarnParamSetsMissing && fourcc == "avc1" {
+		if errors.As(err, &ce) && ce.Code == report.WarnParamSetsMissing && (fourcc == "avc1" || fourcc == "hvc1") {
 			info.fourcc = fourcc
 			info.kind = kind
-			info.recoverAVCC = true
+			if fourcc == "hvc1" {
+				info.recoverHVCC = true
+			} else {
+				info.recoverAVCC = true
+			}
 		} else {
 			if fourcc == "" {
 				fourcc = "unknown"
@@ -828,6 +860,150 @@ func avcFromSamples(samples []Sample) (av.CodecData, bool) {
 	return cd, true
 }
 
+func hevcFromSamples(samples []Sample) (av.CodecData, bool) {
+	var vps, sps, pps []byte
+	for _, s := range samples {
+		for _, n := range nalUnits(s.Data) {
+			if len(n) < 2 {
+				continue
+			}
+			switch (n[0] >> 1) & 0x3f {
+			case 32:
+				if vps == nil {
+					vps = append([]byte{}, n...)
+				}
+			case 33:
+				if sps == nil {
+					sps = append([]byte{}, n...)
+				}
+			case 34:
+				if pps == nil {
+					pps = append([]byte{}, n...)
+				}
+			}
+		}
+		if vps != nil && sps != nil && pps != nil {
+			break
+		}
+	}
+	if vps == nil || sps == nil || pps == nil {
+		return nil, false
+	}
+	cd, err := h265parser.NewCodecDataFromVPSAndSPSAndPPS(vps, sps, pps)
+	if err != nil {
+		return nil, false
+	}
+	return cd, true
+}
+
+func (c *collector) sampleCount(tr *mp4io.Track, node *boxtree.Node) (int, bool) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleSize == nil {
+		return 0, false
+	}
+	if st.SampleSize.SampleSize == 0 {
+		return len(st.SampleSize.Entries), true
+	}
+	box := findFour(node, "stsz")
+	if box == nil {
+		return 0, false
+	}
+	b, err := readExact(c.r, box.Offset, box.Actual)
+	if err != nil || len(b) < 20 {
+		return 0, false
+	}
+	return int(binary.BigEndian.Uint32(b[16:20])), true
+}
+
+func trackNote(tr *mp4io.Track) string {
+	id := 0
+	if tr != nil && tr.Header != nil {
+		id = int(tr.Header.TrackId)
+	}
+	kind := "vide"
+	if tr != nil && tr.Media != nil && tr.Media.Handler != nil {
+		kind = string(tr.Media.Handler.SubType[:])
+	}
+	return fmt.Sprintf("removed %d %s", id, kind)
+}
+
+func (c *collector) noteEdit(tr *mp4io.Track, node *boxtree.Node, kind string) {
+	edits := elstEdits(c.trakBytes(node))
+	if len(edits) == 0 {
+		return
+	}
+	media := mediaTicks(tr)
+	// A short audio priming skip is a normal edit. The samples stay.
+	if kind == "audio" && edits[0].at > 0 && edits[0].at <= 2112 {
+		return
+	}
+	for _, e := range edits {
+		if e.at >= 0 && media > 0 && e.at >= media {
+			c.warn(report.WarnEditList, "edit list removed")
+			return
+		}
+	}
+}
+
+type editAt struct {
+	at int64
+}
+
+func elstEdits(raw []byte) []editAt {
+	off, sz, ok := findFourCC(raw, "elst")
+	if !ok || off+sz > len(raw) || sz < 16 {
+		return nil
+	}
+	body := raw[off+8 : off+sz]
+	if len(body) < 8 {
+		return nil
+	}
+	n := int(binary.BigEndian.Uint32(body[4:8]))
+	var out []editAt
+	p := 8
+	for i := 0; i < n; i++ {
+		if body[0] == 0 {
+			if p+12 > len(body) {
+				break
+			}
+			out = append(out, editAt{at: int64(int32(binary.BigEndian.Uint32(body[p+4:])))})
+			p += 12
+			continue
+		}
+		if p+20 > len(body) {
+			break
+		}
+		out = append(out, editAt{at: int64(binary.BigEndian.Uint64(body[p+8:]))})
+		p += 20
+	}
+	return out
+}
+
+func mediaTicks(tr *mp4io.Track) int64 {
+	st := sampleTable(tr)
+	if st == nil || st.TimeToSample == nil {
+		return 0
+	}
+	var n int64
+	for _, e := range st.TimeToSample.Entries {
+		n += int64(e.Count) * int64(e.Duration)
+	}
+	return n
+}
+
+func findFourCC(b []byte, typ string) (int, int, bool) {
+	for i := 0; i+8 <= len(b); i++ {
+		if string(b[i+4:i+8]) != typ {
+			continue
+		}
+		sz := int(binary.BigEndian.Uint32(b[i:]))
+		if sz >= 8 && i+sz <= len(b) {
+			return i, sz, true
+		}
+	}
+	return 0, 0, false
+}
+
 func nalUnits(b []byte) [][]byte {
 	for _, n := range []int{4, 2, 1} {
 		if u := splitLenPrefixed(b, n); len(u) > 0 {
@@ -1037,6 +1213,37 @@ func externalTrack(tr *mp4io.Track) bool {
 		return false
 	}
 	return ref.Url.Flags&0x1 == 0
+}
+
+// urlNamesFile reports a track whose url entries all name another file.
+func urlNamesFile(raw []byte) bool {
+	if len(raw) < 12 {
+		return false
+	}
+	saw := false
+	self := false
+	for i := 0; i+12 <= len(raw); i++ {
+		if string(raw[i+4:i+8]) != "url " {
+			continue
+		}
+		sz := int(binary.BigEndian.Uint32(raw[i:]))
+		if sz < 12 || i+sz > len(raw) {
+			continue
+		}
+		saw = true
+		flags := binary.BigEndian.Uint32(raw[i+8:i+12]) & 0xffffff
+		named := sz > 12
+		for _, c := range raw[i+12 : i+sz] {
+			if c != 0 {
+				named = true
+				break
+			}
+		}
+		if flags&1 != 0 && !named {
+			self = true
+		}
+	}
+	return saw && !self
 }
 
 func encryptedTrack(tr *mp4io.Track, raw []byte) bool {

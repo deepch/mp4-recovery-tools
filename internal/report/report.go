@@ -52,6 +52,9 @@ const (
 	WarnUUID                    = "uuid"
 	WarnUnknownBox              = "unknown_box"
 	WarnTrackRemoved            = "track_removed"
+	WarnEditList                = "edit_list"
+	WarnHVCCBuilt               = "hvcc_built"
+	WarnMFRAAbsent              = "mfra_absent"
 )
 
 // CodeError is the engine error. Callers show Code, not a free-form contract.
