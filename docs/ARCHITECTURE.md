@@ -382,6 +382,14 @@ codec_unsupported
 aac_config_missing
 aac_config_changed
 external_data
+brand_missing
+brand_truncated
+brand_substituted
+moov_duplicate
+stts_bad
+free_skip
+tail_extra
+avcc_built
 ```
 
 A new code is added to this list in the same change that sets it. `code` is not a free-form string.

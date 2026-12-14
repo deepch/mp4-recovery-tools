@@ -3,6 +3,8 @@ package salvage
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -184,6 +186,15 @@ func (c *collector) fromMovie() {
 		if dropped > 0 {
 			c.warn(report.WarnSampleOutOfRange, info.fourcc)
 		}
+		if info.recoverAVCC {
+			cd, ok := avcFromSamples(samples)
+			if !ok {
+				c.warn(report.WarnParamSetsMissing, "avcC")
+				continue
+			}
+			info.codec = cd
+			c.warn(report.WarnAVCCBuilt, "avcC was built from the bitstream")
+		}
 		if info.kind == "video" && len(samples) > 0 && !anyKey(samples) {
 			c.warn(report.WarnNoKeyframe, info.fourcc)
 			dropped += len(samples)
@@ -276,6 +287,7 @@ type entryInfo struct {
 	frameTicks  int64
 	sync        map[int]bool
 	hasSync     bool
+	recoverAVCC bool
 }
 
 func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, bool) {
@@ -293,16 +305,24 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 	}
 	codec, fourcc, kind, err := codecOf(tr)
 	if err != nil {
-		if fourcc == "" {
-			fourcc = "unknown"
+		var ce *report.CodeError
+		if errors.As(err, &ce) && ce.Code == report.WarnParamSetsMissing && fourcc == "avc1" {
+			info.fourcc = fourcc
+			info.kind = kind
+			info.recoverAVCC = true
+		} else {
+			if fourcc == "" {
+				fourcc = "unknown"
+			}
+			info.unsupported = true
+			info.detail = fourcc
+			return info, true
 		}
-		info.unsupported = true
-		info.detail = fourcc
-		return info, true
+	} else {
+		info.codec = codec
+		info.fourcc = fourcc
+		info.kind = kind
 	}
-	info.codec = codec
-	info.fourcc = fourcc
-	info.kind = kind
 	if st := sampleTable(tr); st != nil && st.SyncSample != nil {
 		info.hasSync = true
 		info.sync = map[int]bool{}
@@ -330,7 +350,7 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	if len(locs) == 0 {
 		return nil, 0, true
 	}
-	durs := expandStts(st.TimeToSample, len(sizes))
+	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)))
 	ctts := expandCtts(st.CompositionOffset, len(sizes))
 	var samples []Sample
 	dropped := 0
@@ -436,6 +456,114 @@ func locate(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) 
 		inconsistent = true
 	}
 	return out, inconsistent
+}
+
+// A lone zero on the last sample is not damage. Every video duration
+// being zero is: restore the frame length from the parameter sets, or
+// leave zeros so the rebuild step uses 3000 ticks at timescale 90000.
+func (c *collector) repairStts(info entryInfo, durs []uint32) []uint32 {
+	if info.kind != "video" || len(durs) < 2 {
+		return durs
+	}
+	var old uint64
+	for _, d := range durs {
+		if d != 0 {
+			return durs
+		}
+		old += uint64(d)
+	}
+	neu := frameTicks(info)
+	var sum uint64
+	if neu > 0 {
+		for i := range durs {
+			durs[i] = neu
+			sum += uint64(neu)
+		}
+	} else {
+		sum = uint64(len(durs)) * 3000
+	}
+	c.warn(report.WarnSttsBad, fmt.Sprintf("old sum %d, new sum %d", old, sum))
+	return durs
+}
+
+func frameTicks(info entryInfo) uint32 {
+	type fpsSource interface {
+		FPS() int
+	}
+	src, ok := info.codec.(fpsSource)
+	if !ok || info.timescale <= 0 || src.FPS() <= 1 {
+		return 0
+	}
+	ticks := uint32(info.timescale) / uint32(src.FPS())
+	if ticks == 0 {
+		return 0
+	}
+	return ticks
+}
+
+func avcFromSamples(samples []Sample) (av.CodecData, bool) {
+	var sps, pps []byte
+	for _, s := range samples {
+		for _, n := range nalUnits(s.Data) {
+			if len(n) < 4 {
+				continue
+			}
+			switch n[0] & 0x1f {
+			case 7:
+				if sps == nil {
+					sps = append([]byte{}, n...)
+				}
+			case 8:
+				if pps == nil {
+					pps = append([]byte{}, n...)
+				}
+			}
+		}
+		if sps != nil && pps != nil {
+			break
+		}
+	}
+	if sps == nil || pps == nil {
+		return nil, false
+	}
+	cd, err := h264parser.NewCodecDataFromSPSAndPPS(sps, pps)
+	if err != nil {
+		return nil, false
+	}
+	return cd, true
+}
+
+func nalUnits(b []byte) [][]byte {
+	for _, n := range []int{4, 2, 1} {
+		if u := splitLenPrefixed(b, n); len(u) > 0 {
+			return u
+		}
+	}
+	return nil
+}
+
+func splitLenPrefixed(b []byte, n int) [][]byte {
+	var out [][]byte
+	for len(b) >= n {
+		var sz int
+		switch n {
+		case 4:
+			sz = int(binary.BigEndian.Uint32(b[:4]))
+		case 2:
+			sz = int(binary.BigEndian.Uint16(b[:2]))
+		default:
+			sz = int(b[0])
+		}
+		if sz < 1 || n+sz > len(b) {
+			return nil
+		}
+		out = append(out, b[n:n+sz])
+		b = b[n+sz:]
+	}
+	if len(b) != 0 {
+		return nil
+	}
+	return out
 }
 
 func expandStts(st *mp4io.TimeToSample, n int) []uint32 {

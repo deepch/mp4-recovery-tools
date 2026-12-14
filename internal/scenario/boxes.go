@@ -23,6 +23,15 @@ var descendBox = map[string]bool{
 	"traf": true, "mvex": true,
 }
 
+func visualEntry(typ string) bool {
+	switch typ {
+	case "avc1", "avc3", "hvc1", "hev1", "encv":
+		return true
+	default:
+		return false
+	}
+}
+
 func scanBoxes(b []byte) []hit {
 	var out []hit
 	var walk func(start, end int, parent string)
@@ -44,10 +53,13 @@ func scanBoxes(b []byte) []hit {
 			}
 			out = append(out, hit{off: pos, size: sz, hdr: hdr, typ: typ, parent: parent})
 			child := pos + hdr
-			if typ == "stsd" {
+			switch typ {
+			case "stsd":
 				child = pos + hdr + 8
+			case "avc1", "avc3", "hvc1", "hev1", "encv":
+				child = pos + hdr + 78
 			}
-			if descendBox[typ] && child < pos+sz {
+			if (descendBox[typ] || visualEntry(typ)) && child < pos+sz {
 				walk(child, pos+sz, typ)
 			}
 			pos += sz
@@ -269,7 +281,8 @@ func hugeFtyp(b []byte) []byte {
 }
 
 func insertPSSH(b []byte) ([]byte, error) {
-	h, ok := findType(b, "moov")
+	out := append([]byte{}, b...)
+	h, ok := findType(out, "moov")
 	if !ok {
 		return nil, errMissing("moov")
 	}
@@ -277,7 +290,7 @@ func insertPSSH(b []byte) ([]byte, error) {
 	for i := 0; i < 16; i++ {
 		payload[4+i] = 1
 	}
-	return insertAt(b, h.off+h.hdr, box("pssh", payload)), nil
+	return insertAt(out, h.off+h.hdr, box("pssh", payload)), nil
 }
 
 func stcoToCo64(b []byte) ([]byte, error) {
@@ -382,6 +395,196 @@ func stcoPastEOF(b []byte) ([]byte, error) {
 		return nil, errMissing("stco")
 	}
 	return out, nil
+}
+
+// insertGap splices extra at a box boundary. A box that ends at that
+// boundary is not grown.
+func insertGap(b []byte, at int, extra []byte) []byte {
+	return insertBytes(b, at, extra, int64(at))
+}
+
+// insertInside splices extra into a sample. Offsets that point at the
+// sample stay put; later offsets move.
+func insertInside(b []byte, at int, extra []byte) []byte {
+	return insertBytes(b, at, extra, int64(at)+1)
+}
+
+func insertBytes(b []byte, at int, extra []byte, shiftMin int64) []byte {
+	delta := len(extra)
+	for _, h := range scanBoxes(b) {
+		if h.off < at && at < h.off+h.size {
+			growBox(b, h, delta)
+		}
+	}
+	out := make([]byte, 0, len(b)+delta)
+	out = append(out, b[:at]...)
+	out = append(out, extra...)
+	out = append(out, b[at:]...)
+	addAbs(out, shiftMin, int64(delta))
+	return out
+}
+
+func growBox(b []byte, h hit, delta int) {
+	if h.hdr == 16 {
+		v := binary.BigEndian.Uint64(b[h.off+8:])
+		binary.BigEndian.PutUint64(b[h.off+8:], v+uint64(delta))
+		return
+	}
+	v := binary.BigEndian.Uint32(b[h.off:])
+	if v == 0 || v == 1 {
+		return
+	}
+	binary.BigEndian.PutUint32(b[h.off:], v+uint32(delta))
+}
+
+func dropFtyp(b []byte) ([]byte, error) {
+	h, ok := findType(b, "ftyp")
+	if !ok {
+		return nil, errMissing("ftyp")
+	}
+	return replaceRange(b, h.off, h.size, nil), nil
+}
+
+func trimFtyp(b []byte, keep int) ([]byte, error) {
+	h, ok := findType(b, "ftyp")
+	if !ok || keep < 8 || keep > h.size {
+		return nil, errMissing("ftyp")
+	}
+	neu := append([]byte{}, b[h.off:h.off+keep]...)
+	binary.BigEndian.PutUint32(neu[:4], uint32(keep))
+	return replaceRange(b, h.off, h.size, neu), nil
+}
+
+func zeroFtypBrand(b []byte) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := findType(out, "ftyp")
+	if !ok || h.size < 12 {
+		return nil, errMissing("ftyp")
+	}
+	for i := h.off + 8; i < h.off+h.size; i++ {
+		out[i] = 0
+	}
+	return out, nil
+}
+
+func moovWithShiftedOffsets(b []byte) ([]byte, error) {
+	h, ok := findType(b, "moov")
+	if !ok {
+		return nil, errMissing("moov")
+	}
+	dup := append([]byte{}, b[h.off:h.off+h.size]...)
+	for _, c := range scanBoxes(dup) {
+		if c.typ != "stco" || c.size < 16 {
+			continue
+		}
+		n := int(binary.BigEndian.Uint32(dup[c.off+12:]))
+		for i := 0; i < n; i++ {
+			at := c.off + 16 + 4*i
+			if at+4 > len(dup) {
+				break
+			}
+			v := binary.BigEndian.Uint32(dup[at:])
+			binary.BigEndian.PutUint32(dup[at:], v+0x100000)
+		}
+	}
+	out := make([]byte, 0, len(b)+len(dup))
+	out = append(out, b...)
+	out = append(out, dup...)
+	return out, nil
+}
+
+func zeroVideoDurations(b []byte) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := videoBox(out, "stts")
+	if !ok || h.size < 20 {
+		return nil, errMissing("stts")
+	}
+	n := int(binary.BigEndian.Uint32(out[h.off+12:]))
+	if n < 1 || h.off+16+8*n > h.off+h.size {
+		return nil, errMissing("stts")
+	}
+	for i := 0; i < n; i++ {
+		binary.BigEndian.PutUint32(out[h.off+20+8*i:], 0)
+	}
+	return out, nil
+}
+
+func insertFreePayload(b []byte, n int) ([]byte, error) {
+	h, ok := findType(b, "ftyp")
+	if !ok {
+		return nil, errMissing("ftyp")
+	}
+	body := make([]byte, n)
+	return insertGap(b, h.off+h.size, box("free", body)), nil
+}
+
+func dropAVCCPrepend(b []byte) ([]byte, error) {
+	b = append([]byte{}, b...)
+	h, ok := findType(b, "avcC")
+	if !ok {
+		return nil, errMissing("avcC")
+	}
+	payload := append([]byte{}, b[h.off+h.hdr:h.off+h.size]...)
+	sps, pps, err := spsPPS(payload)
+	if err != nil {
+		return nil, err
+	}
+	out := replaceRange(b, h.off, h.size, nil)
+	sampleAt, stsz, ok := firstVideoSample(out)
+	if !ok {
+		return nil, errMissing("sample")
+	}
+	extra := append(avccNAL(sps), avccNAL(pps)...)
+	out = insertInside(out, sampleAt, extra)
+	if stsz.off+24 > len(out) {
+		return nil, errMissing("stsz")
+	}
+	if binary.BigEndian.Uint32(out[stsz.off+12:]) != 0 {
+		return nil, errMissing("stsz table")
+	}
+	sz := binary.BigEndian.Uint32(out[stsz.off+20:])
+	binary.BigEndian.PutUint32(out[stsz.off+20:], sz+uint32(len(extra)))
+	return out, nil
+}
+
+func videoBox(b []byte, typ string) (hit, bool) {
+	trak, ok := videoTrak(b)
+	if !ok {
+		return hit{}, false
+	}
+	for _, h := range scanBoxes(b) {
+		if h.typ == typ && h.off >= trak.off && h.off < trak.off+trak.size {
+			return h, true
+		}
+	}
+	return hit{}, false
+}
+
+func videoTrak(b []byte) (hit, bool) {
+	for _, h := range scanBoxes(b) {
+		if h.typ != "trak" {
+			continue
+		}
+		for _, c := range scanBoxes(b) {
+			if c.typ == "vmhd" && c.off >= h.off && c.off < h.off+h.size {
+				return h, true
+			}
+		}
+	}
+	return hit{}, false
+}
+
+func firstVideoSample(b []byte) (int, hit, bool) {
+	stco, ok := videoBox(b, "stco")
+	stsz, szOK := videoBox(b, "stsz")
+	if !ok || !szOK || stco.size < 20 || stsz.size < 24 {
+		return 0, hit{}, false
+	}
+	if binary.BigEndian.Uint32(b[stco.off+12:]) < 1 {
+		return 0, hit{}, false
+	}
+	off := int(binary.BigEndian.Uint32(b[stco.off+16:]))
+	return off, stsz, true
 }
 
 type missingBox string
