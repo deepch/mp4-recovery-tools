@@ -3,6 +3,7 @@ package salvage
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 
 	"github.com/deepch/mp4-recovery-tools/internal/boxtree"
@@ -225,44 +226,88 @@ func (c *collector) scanAAC(body []byte) *Track {
 	return &tr
 }
 
+type runFit int
+
+const (
+	runFull runFit = iota
+	runPrefix
+	runNone
+)
+
 func (c *collector) fromFragments() {
-	var dataEnd int64
-	_ = dataEnd
+	kept := 0
+	saw := false
 	for _, fr := range c.tree.Frags {
+		if fr.Node != nil {
+			saw = true
+		}
 		if fr.Movie == nil || fr.Err != nil || fr.Node == nil {
 			continue
 		}
+		seq := uint32(0)
+		if fr.Movie.Header != nil {
+			seq = fr.Movie.Header.Seqnum
+		}
 		mdat := pairMdat(c.tree, fr.Node)
-		if mdat == nil {
-			c.warn(report.WarnFragmentTruncated, "moof")
+		if mdat == nil || mdatShort(mdat) {
+			c.warn(report.WarnFragmentTruncated, fmt.Sprintf("fragment %d cut_offset %d", seq, c.size))
 			continue
 		}
-		fit := true
-		var got [][]Sample
 		end := int64(0)
+		got := false
 		for i, traf := range fr.Movie.Tracks {
 			if i >= len(c.tree.Movie.Tracks) {
 				break
 			}
-			samples, next, ok := c.trafSamples(fr.Node, traf, i, mdat, end)
-			if !ok {
-				fit = false
-				break
+			samples, next, fit := c.trafSamples(fr.Node, traf, i, mdat, end)
+			if next > end {
+				end = next
 			}
-			got = append(got, samples)
-			end = next
-		}
-		if !fit {
-			c.warn(report.WarnFragmentTruncated, "trun")
-			continue
-		}
-		for i, samples := range got {
-			if i >= len(c.out.Tracks) || c.out.Tracks[i].Codec == nil {
+			if fit != runFull {
+				c.warn(report.WarnFragmentTruncated, fmt.Sprintf("fragment %d data_offset", seq))
+			}
+			if i >= len(c.out.Tracks) || c.out.Tracks[i].Codec == nil || len(samples) == 0 {
 				continue
 			}
 			c.out.Tracks[i].Samples = append(c.out.Tracks[i].Samples, samples...)
+			got = true
+		}
+		if got {
+			kept++
 		}
 	}
+	if kept > 0 {
+		c.warn(report.WarnFragmentedFlattened, fmt.Sprintf("fragments were gathered into a progressive file, %d", kept))
+	}
+	if saw {
+		c.noteMFRA()
+	}
+}
+
+// mdatShort is a fragment body that was cut. A complete mdat with a bad
+// offset keeps a sample prefix instead.
+func mdatShort(m *boxtree.Node) bool {
+	if m == nil {
+		return true
+	}
+	return m.Truncated || m.Declared > m.Actual
+}
+
+func (c *collector) noteMFRA() {
+	var last *boxtree.Node
+	for _, n := range c.tree.Root {
+		if n == nil {
+			continue
+		}
+		if string(n.FourCC[:]) == "mfra" {
+			return
+		}
+		last = n
+	}
+	if last == nil || string(last.FourCC[:]) != "mdat" {
+		return
+	}
+	c.warn(report.WarnMFRAAbsent, "mfra was absent and is not required for playback")
 }
 
 func pairMdat(tree *boxtree.Tree, moof *boxtree.Node) *boxtree.Node {
@@ -281,22 +326,59 @@ func pairMdat(tree *boxtree.Tree, moof *boxtree.Node) *boxtree.Node {
 	return best
 }
 
-func (c *collector) trafSamples(moof *boxtree.Node, traf *mp4io.TrackFrag, index int, mdat *boxtree.Node, prevEnd int64) ([]Sample, int64, bool) {
+func (c *collector) trafSamples(moof *boxtree.Node, traf *mp4io.TrackFrag, index int, mdat *boxtree.Node, prevEnd int64) ([]Sample, int64, runFit) {
 	if traf == nil || traf.Run == nil {
-		return nil, prevEnd, false
+		return nil, prevEnd, runNone
 	}
 	tr := c.tree.Movie.Tracks[index]
 	info, _ := c.inspect(tr, nil)
 	if info.encrypted || info.unsupported || info.external || info.codec == nil {
-		return nil, prevEnd, true
+		return nil, prevEnd, runFull
 	}
-	base := moof.Offset
+	var best []Sample
+	bestEnd := prevEnd
+	for _, base := range runBases(moof, traf, index, prevEnd) {
+		samples, end, full := c.takeRun(traf, info, mdat, base)
+		if full {
+			return samples, end, runFull
+		}
+		if len(samples) > len(best) {
+			best = samples
+			bestEnd = end
+		}
+	}
+	if len(best) == 0 {
+		return nil, prevEnd, runNone
+	}
+	return best, bestEnd, runPrefix
+}
+
+func runBases(moof *boxtree.Node, traf *mp4io.TrackFrag, index int, prevEnd int64) []int64 {
+	implicit := moof.Offset
 	if index > 0 {
-		base = prevEnd
+		implicit = prevEnd
 	}
 	if traf.Header != nil && traf.Header.Flags&mp4io.TFHD_BASE_DATA_OFFSET != 0 {
-		base = int64(traf.Header.BaseDataOffset)
+		implicit = int64(traf.Header.BaseDataOffset)
 	}
+	raw := []int64{implicit}
+	if traf.Header != nil && traf.Header.Flags&mp4io.TFHD_BASE_DATA_OFFSET != 0 {
+		raw = append(raw, int64(traf.Header.BaseDataOffset))
+	}
+	raw = append(raw, moof.Offset, moof.Offset+moof.Actual)
+	var out []int64
+	seen := map[int64]bool{}
+	for _, b := range raw {
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		out = append(out, b)
+	}
+	return out
+}
+
+func (c *collector) takeRun(traf *mp4io.TrackFrag, info entryInfo, mdat *boxtree.Node, base int64) ([]Sample, int64, bool) {
 	run := traf.Run
 	pos := base
 	if run.Flags&mp4io.TRUN_DATA_OFFSET != 0 {
@@ -304,7 +386,7 @@ func (c *collector) trafSamples(moof *boxtree.Node, traf *mp4io.TrackFrag, index
 	}
 	var out []Sample
 	var clock int64
-	for i, e := range run.Entries {
+	for _, e := range run.Entries {
 		sz := e.Size
 		dur := e.Duration
 		if traf.Header != nil {
@@ -315,20 +397,13 @@ func (c *collector) trafSamples(moof *boxtree.Node, traf *mp4io.TrackFrag, index
 				dur = traf.Header.DefaultDuration
 			}
 		}
-		if !inside(c.tree, pos, int64(sz), c.size) || sz == 0 {
-			return nil, pos, false
-		}
-		// The sample must sit in this fragment's mdat, not an earlier one.
-		if !inNode(mdat, pos, int64(sz)) {
-			return nil, pos, false
+		if sz == 0 || !inside(c.tree, pos, int64(sz), c.size) || !inNode(mdat, pos, int64(sz)) {
+			return out, pos, false
 		}
 		buf := make([]byte, sz)
 		n, err := c.r.ReadAt(buf, pos)
-		if err != nil && n != len(buf) {
-			return nil, pos, false
-		}
-		if n != len(buf) {
-			return nil, pos, false
+		if err != nil || n != len(buf) {
+			return out, pos, false
 		}
 		buf = normalize(buf, info.kind)
 		s := Sample{Data: buf, Timescale: info.timescale}
@@ -342,14 +417,8 @@ func (c *collector) trafSamples(moof *boxtree.Node, traf *mp4io.TrackFrag, index
 			s.DecodeTime = ticksToDur(clock, int64(info.timescale))
 			clock += s.Ticks
 		}
-		_ = i
 		out = append(out, s)
 		pos += int64(sz)
-	}
-	if info.kind == "video" && len(out) > 0 && !anyKey(out) && len(c.out.Tracks) > index && len(c.out.Tracks[index].Samples) == 0 {
-		// A later fragment may hold the keyframe; a fragment with no key of its
-		// own is kept when an earlier fragment already has one. The caller drops
-		// a video track that never sees a keyframe.
 	}
 	return out, pos, true
 }

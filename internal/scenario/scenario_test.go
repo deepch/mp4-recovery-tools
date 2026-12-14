@@ -142,6 +142,14 @@ func scenarios(seed []byte) []scenario {
 		{"track-video-only", func(t *testing.T) { trackVideoOnly(t, seed) }},
 		{"track-audio-only", func(t *testing.T) { trackAudioOnly(t, seed) }},
 		{"track-video-aac", func(t *testing.T) { trackVideoAAC(t, seed) }},
+		{"elst-bad", func(t *testing.T) { elstBad(t, seed) }},
+		{"dref-external", func(t *testing.T) { drefExternal(t, seed) }},
+		{"track-empty", func(t *testing.T) { trackEmpty(t, seed) }},
+		{"track-hevc", func(t *testing.T) { trackHEVC(t) }},
+		{"frag-moof-mdat", func(t *testing.T) { fragMoofMdat(t, seed) }},
+		{"frag-tfhd-trun-broken", func(t *testing.T) { fragTfhdTrunBroken(t, seed) }},
+		{"frag-last-incomplete", func(t *testing.T) { fragLastIncomplete(t, seed) }},
+		{"frag-mfra-missing", func(t *testing.T) { fragMfraMissing(t, seed) }},
 	}
 }
 
