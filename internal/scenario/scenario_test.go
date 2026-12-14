@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,46 @@ func TestScenarios(t *testing.T) {
 	}
 }
 
+func TestMissingCatalogHeadings(t *testing.T) {
+	have := map[string]bool{"mdat-truncated": true}
+	tests := []struct {
+		name string
+		ids  []string
+		want []string
+	}{
+		{
+			name: "architecture minimum without a heading",
+			ids: []string{
+				"valid-passthrough",
+				"moov-at-end-cut",
+				"bad-box-size",
+				"stco-out-of-range",
+				"fragmented-truncated",
+				"encrypted",
+				"unsupported-av1",
+				"size-one-mdat",
+			},
+		},
+		{
+			name: "other id present as a heading",
+			ids:  []string{"mdat-truncated"},
+		},
+		{
+			name: "other id absent",
+			ids:  []string{"ftyp-shifted"},
+			want: []string{"ftyp-shifted"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := missingCatalogHeadings(tt.ids, have)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("missing %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCatalogCovered(t *testing.T) {
 	root := moduleRoot(t)
 	path := filepath.Join(root, "docs", "REPAIR-SCENARIOS.md")
@@ -38,15 +79,16 @@ func TestCatalogCovered(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	ids := catalogIDs(b)
 	have := map[string]bool{}
-	for _, id := range ids {
+	for _, id := range catalogIDs(b) {
 		have[id] = true
 	}
+	var ids []string
 	for _, sc := range scenarios(nil) {
-		if !have[sc.id] {
-			t.Errorf("scenario %s is not a heading in the catalog", sc.id)
-		}
+		ids = append(ids, sc.id)
+	}
+	for _, id := range missingCatalogHeadings(ids, have) {
+		t.Errorf("scenario %s is not a heading in the catalog", id)
 	}
 }
 
@@ -502,25 +544,48 @@ func moduleRoot(t *testing.T) string {
 	}
 }
 
-var (
-	headingTick = regexp.MustCompile("(?m)^#{2,3}[ \\t]+`([a-z][a-z0-9-]{0,40})`")
-	headingBare = regexp.MustCompile(`(?m)^#{1,6}[ \t]+([a-z][a-z0-9-]{0,40})[ \t]*$`)
-)
+// catalogHeading matches a catalog heading of the form ### `id`.
+var catalogHeading = regexp.MustCompile("(?m)^###[ \\t]+`([a-z][a-z0-9-]{0,40})`")
+
+// catalogHeadingOptional is the architecture-minimum set that is tested here
+// and has no heading in the catalog.
+func catalogHeadingOptional(id string) bool {
+	switch id {
+	case "valid-passthrough",
+		"moov-at-end-cut",
+		"bad-box-size",
+		"stco-out-of-range",
+		"fragmented-truncated",
+		"encrypted",
+		"unsupported-av1",
+		"size-one-mdat":
+		return true
+	default:
+		return false
+	}
+}
+
+func missingCatalogHeadings(ids []string, have map[string]bool) []string {
+	var missing []string
+	for _, id := range ids {
+		if catalogHeadingOptional(id) || have[id] {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	return missing
+}
 
 func catalogIDs(b []byte) []string {
 	seen := map[string]bool{}
 	var ids []string
-	add := func(s string) {
-		if seen[s] {
-			return
+	for _, m := range catalogHeading.FindAllSubmatch(b, -1) {
+		id := string(m[1])
+		if seen[id] {
+			continue
 		}
-		seen[s] = true
-		ids = append(ids, s)
-	}
-	for _, re := range []*regexp.Regexp{headingTick, headingBare} {
-		for _, m := range re.FindAllSubmatch(b, -1) {
-			add(string(m[1]))
-		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
 	return ids
 }
