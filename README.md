@@ -1,37 +1,40 @@
 # mp4-recovery-tools
 
-Recover a broken MP4: keep as much video and audio as can still be played, and say what was dropped.
+This tool repairs a broken MP4, keeps as much playable video and audio as it can, and the report says what was dropped.
 
-## Why
+![The local service at a desktop width, with Browse on the idle screen.](doc/img/service-desktop.png)
 
-The file was cut off while recording, downloading, or copying. The `moov` header is missing, the sample tables are wrong, or `mdat` is short. A player will not open it. This program builds a new MP4 from what is left and reports what it saved.
+![The same service page at a narrow width.](doc/img/service-narrow.png)
 
-## Who uses it
+## Quick start
 
-One repair engine, three fronts:
+Go 1.26 builds the command and the local service from this repository.
 
-| Front | How the file is given |
+```sh
+go build -o mp4recover ./cmd/mp4recover
+go build -o mp4recover-svc ./cmd/mp4recover-svc
+```
+
+Repair a file:
+
+```sh
+mp4recover repair input.mp4 -o output.mp4
+```
+
+Start the service on this machine and open it in a browser:
+
+```sh
+MP4RECOVER_ADDR=127.0.0.1:8080 ./mp4recover-svc
+```
+
+The page is `http://127.0.0.1:8080`.
+
+## Docs
+
+| Page | What it covers |
 | --- | --- |
-| Service in the browser | Upload on the site. This is the main product. |
-| macOS, Windows, Linux | Browse button in the app. |
-| Console | `mp4recover repair broken.mp4 -o fixed.mp4` |
+| [Guide](doc/guide.md) | Install, the CLI, the service, the desktop window, and the report |
+| [Architecture](doc/architecture.md) | How a file is repaired |
+| [API](doc/api.md) | HTTP routes for jobs and the page |
 
-## What it stands on
-
-The container is read and written with [github.com/deepch/vdk/format/mp4](https://github.com/deepch/vdk/tree/master/format/mp4). We extend that library for repair without changing the streaming servers that already use it.
-
-## Status
-
-The repository is up. Architecture, the repair-scenario catalog, the library notes, and the service preview are in review. The domain is not chosen yet.
-
-License: MIT.
-
-## Commands
-
-`mp4recover repair broken.mp4 -o fixed.mp4` builds a new progressive MP4. Text goes to stdout. `--report report.json` also writes JSON, and `--report -` writes only JSON to stdout.
-
-`mp4recover probe broken.mp4` prints the kind and the warnings and does not create a file.
-
-`mp4recover version` prints the version.
-
-The service starts as `mp4recover-svc` and listens on `MP4RECOVER_ADDR` (default `:8080`).
+License: MIT. See [LICENSE](LICENSE).
