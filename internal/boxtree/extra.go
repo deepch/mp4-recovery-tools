@@ -18,6 +18,13 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 		}
 	}
 	if len(nodes) == 0 {
+		if brand := t.stillImage(); brand != "" {
+			t.ImageBrand = brand
+			return
+		}
+		if report.Has(t.Warnings, report.WarnBoxTooDeep) {
+			return
+		}
 		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovMissing})
 		return
 	}
@@ -187,6 +194,7 @@ func (t *Tree) noteBrand(r io.ReaderAt) {
 	if t.Movie == nil {
 		return
 	}
+	t.captureBrands(r)
 	var f *Node
 	for _, n := range t.Root {
 		if cc(n.FourCC) == "ftyp" && n.Actual >= 8 {
@@ -225,6 +233,7 @@ func (t *Tree) noteBrand(r io.ReaderAt) {
 		return
 	}
 	if len(payload) >= 8 && (len(payload)-8)%4 == 0 {
+		t.noteFragmentBrand()
 		return
 	}
 	brands := []string{string(payload[:4])}
@@ -454,4 +463,104 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+func (t *Tree) captureBrands(r io.ReaderAt) {
+	if t.Major != "" || len(t.Brands) > 0 {
+		return
+	}
+	var f *Node
+	for _, n := range t.Root {
+		if cc(n.FourCC) == "ftyp" && n.Actual >= int64(n.HeaderLen)+8 {
+			f = n
+			break
+		}
+	}
+	if f == nil {
+		return
+	}
+	b, err := readSpan(r, f.Offset, f.Actual)
+	if err != nil || len(b) < f.HeaderLen+8 {
+		return
+	}
+	payload := b[f.HeaderLen:]
+	if len(payload) < 4 || allZero(payload[:4]) || !printable(fourBytes(payload[:4])) {
+		return
+	}
+	major := string(payload[:4])
+	brands := []string{major}
+	rest := payload[8:]
+	for len(rest) >= 4 {
+		if printable(fourBytes(rest[:4])) && !allZero(rest[:4]) {
+			brands = append(brands, string(rest[:4]))
+		}
+		rest = rest[4:]
+	}
+	t.Major = major
+	t.Brands = brands
+}
+
+func (t *Tree) noteFragmentBrand() {
+	var old []string
+	seen := map[string]bool{}
+	add := func(b string) {
+		if !fragmentBrand(b) || seen[b] {
+			return
+		}
+		seen[b] = true
+		old = append(old, b)
+	}
+	add(t.Major)
+	for _, b := range t.Brands {
+		add(b)
+	}
+	if len(old) == 0 {
+		return
+	}
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnBrandSubstituted,
+		Detail: "brand changed from " + strings.Join(old, " ") + " to isom",
+	})
+}
+
+func fragmentBrand(b string) bool {
+	switch b {
+	case "iso5", "iso6", "dash":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *Tree) stillImage() string {
+	if !t.hasTop("meta") {
+		return ""
+	}
+	if stillBrand(t.Major) {
+		return t.Major
+	}
+	for _, b := range t.Brands {
+		if stillBrand(b) {
+			return b
+		}
+	}
+	return ""
+}
+
+func (t *Tree) hasTop(name string) bool {
+	for _, n := range t.Root {
+		if cc(n.FourCC) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func stillBrand(b string) bool {
+	switch b {
+	case "heic", "avif", "mif1", "msf1":
+		return true
+	default:
+		return false
+	}
 }

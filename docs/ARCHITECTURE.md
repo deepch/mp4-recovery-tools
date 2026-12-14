@@ -178,13 +178,13 @@ type Tree struct {
 
 Top-level algorithm. The parent is the whole file `[0, Size)`:
 
-1. Depth greater than 64: the node gets `Err = "box_too_deep"`, warning `box_too_deep`, and the walk does not descend. The limit is 64 so a deep nest cannot grow the stack.
+1. Depth greater than 32, or more than 10000 boxes at one level: the node gets `Err = "box_too_deep"`, warning `box_too_deep`, and the walk does not descend. A real movie fits in about fifteen levels. The sibling cap stops one level from being read without bound.
 2. Read the header. An implausible header at the top level: move forward 1 byte and keep searching. Warning `resync` is written once per hole. `offset` is the first byte of the hole, not every discarded byte. Inside a parent, bytes are not scanned one by one: the current child is cut at the parent boundary, warning `bad_box_size`.
 3. `size == 1`: the header is 16 bytes and the size comes from `largesize`. `largesize < 16` is `bad_box_size`.
 4. `size == 0` is allowed only when the bytes through the end of the parent do not themselves look like a header. Otherwise `bad_box_size`, and the top level resynchronizes.
 5. When the declared end runs past the parent or past EOF, first scan the bytes of this box that are actually present, and only at the top level. Look for a plausible header with fourcc `ftyp`, `moov`, `moof`, `mdat`, `free`, or `sidx`. A candidate counts when its own size is at least the header length and either it ends exactly at EOF or the next bytes are another plausible header. The first such candidate ends the current box: `bad_box_size`, and the walk continues at the candidate. No candidate: the box is cut at the available bytes, `Truncated = true`, same warning. For `mdat`, also add `truncated_mdat`. Inside a healthy box whose declared end lies in the file, media bytes are not scanned for a fourcc. A chance `moov` string inside a frame must not split `mdat`.
-6. Containers we descend into: `moov`, `trak`, `mdia`, `minf`, `stbl`, `dinf`, `edts`, `mvex`, `moof`, `traf`, `udta`. Children of a container are parsed even when one child is broken. Every other fourcc is a leaf. A leaf body is not read, except for the typed parse below. Step 5 does not search a container for a sibling fourcc: children are already parsed from their own sizes.
-7. `mdat`, `free`, `skip`, and `wide` are leaves with a span. The body is not read.
+6. Containers we descend into: `moov`, `trak`, `mdia`, `minf`, `stbl`, `dinf`, `edts`, `mvex`, `moof`, `traf`, `udta`. `free` and `skip` are descended only when the body starts with a box header that fits inside the parent, so a nest of them hits the depth limit. Children of a container are parsed even when one child is broken. Every other fourcc is a leaf. A leaf body is not read, except for the typed parse below. Step 5 does not search a container for a sibling fourcc: children are already parsed from their own sizes.
+7. `mdat` and `wide` are leaves with a span. `free` and `skip` keep a span too. Their body is not read as media. Padding that does not start with a box stays a leaf.
 8. `uuid` is a leaf. The 16-byte UUID is read into the node (it is not media) so encryption can be recognized and C2PA can be left behind. The rest is not read.
 
 A second pass parses typed boxes only when `Truncated == false` and `Actual == Declared`:
@@ -282,13 +282,13 @@ The two flags are independent. A complete file that was rewritten has `truncated
 
 Package `internal/remux`. The output is one progressive MP4: `ftyp`, then `mdat`, then `moov`. Fragments are not written.
 
-`ftyp`: major brand `isom`, minor version `0x200`, compatible brands `isom`, `iso2`, `mp41`, plus `avc1` when there is an AVC track.
+`ftyp`: major brand `isom`, or `mp42` when the progressive input major is `mp42`. Minor version `0x200`. Compatible brands `isom`, `iso2`, `mp41`, plus `avc1` only when an AVC track survives. `avc1` is not copied when the surviving video is HEVC or only audio remains. `iso5`, `iso6`, and `dash` are not copied onto the progressive file. The major becomes `isom`, and warning `brand_substituted` names the old brand and `isom`.
 
 The box order inside `moov` matches what `format/mp4.Muxer` builds on commit `dc22c36`, so a short file stays recognizable to the existing demuxer:
 
 - `mvhd` with matrix `{0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000}`, timescale `10000`, duration equal to the maximum track in that scale;
 - for each track, `trak` / `tkhd` (flags `0x0003`, enabled and in movie) / `mdia` / `mdhd` / `hdlr` (`vide` or `soun`) / `minf` / `stbl`;
-- `stsd`: AVC is `avc1` and `avcC` from `CodecData.AVCDecoderConfRecordBytes()`; HEVC is `hvc1` and `hvcC` from the same method on `h265parser.CodecData`; AAC is `mp4a` and `esds` from `MPEG4AudioConfigBytes()`;
+- `stsd`: AVC is `avc1` and `avcC` from `CodecData.AVCDecoderConfRecordBytes()`; HEVC is `hvc1` and `hvcC` from the same method on `h265parser.CodecData`; AAC is `mp4a` and `esds` from `MPEG4AudioConfigBytes()`; G.711 is `ulaw` or `alaw` with the raw sample bytes and no `esds`;
 - `stts`, `stsc` (one sample per chunk, `samples_per_chunk = 1`), `stsz`, `stco` or `co64`, and for video `stss` and `ctts`;
 - `dref` / `url` with the self-reference flag `0x000001`.
 

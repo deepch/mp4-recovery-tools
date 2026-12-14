@@ -89,23 +89,47 @@ func Write(dst io.WriteSeeker, media salvage.Media) error {
 }
 
 func fileType(media salvage.Media) mp4io.FileType {
-	brands := []uint32{
-		uint32(mp4io.StringToTag("isom")),
-		uint32(mp4io.StringToTag("iso2")),
-		uint32(mp4io.StringToTag("mp41")),
+	major := "isom"
+	if media.Major == "mp42" && !mediaFragmentBrand(media) {
+		major = "mp42"
 	}
+	names := []string{"isom", "iso2"}
 	if hasAVC(media) {
-		brands = []uint32{
-			uint32(mp4io.StringToTag("isom")),
-			uint32(mp4io.StringToTag("iso2")),
-			uint32(mp4io.StringToTag("avc1")),
-			uint32(mp4io.StringToTag("mp41")),
-		}
+		names = append(names, "avc1")
+	}
+	names = append(names, "mp41")
+	if major == "mp42" {
+		names = append([]string{"mp42"}, names...)
+	}
+	brands := make([]uint32, len(names))
+	for i, name := range names {
+		brands[i] = uint32(mp4io.StringToTag(name))
 	}
 	return mp4io.FileType{
-		MajorBrand:       uint32(mp4io.StringToTag("isom")),
+		MajorBrand:       uint32(mp4io.StringToTag(major)),
 		MinorVersion:     0x200,
 		CompatibleBrands: brands,
+	}
+}
+
+func mediaFragmentBrand(media salvage.Media) bool {
+	if fragmentBrandName(media.Major) {
+		return true
+	}
+	for _, b := range media.Brands {
+		if fragmentBrandName(b) {
+			return true
+		}
+	}
+	return false
+}
+
+func fragmentBrandName(b string) bool {
+	switch b {
+	case "iso5", "iso6", "dash":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -286,6 +310,30 @@ func fillVideo(sd *mp4io.SampleDesc, tr salvage.Track) error {
 }
 
 func fillAudio(sd *mp4io.SampleDesc, tr salvage.Track) error {
+	if tr.FourCC == "ulaw" || tr.FourCC == "alaw" {
+		tag := mp4io.ULAW
+		if tr.FourCC == "alaw" {
+			tag = mp4io.ALAW
+		}
+		ch := 1
+		rate := 8000.0
+		if a, ok := tr.Codec.(av.AudioCodecData); ok {
+			if n := a.ChannelLayout().Count(); n > 0 {
+				ch = n
+			}
+			if a.SampleRate() > 0 {
+				rate = float64(a.SampleRate())
+			}
+		}
+		sd.G711Desc = &mp4io.G711Desc{
+			Format:           tag,
+			DataRefIdx:       1,
+			NumberOfChannels: uint16(ch),
+			SampleSize:       8,
+			SampleRate:       rate,
+		}
+		return nil
+	}
 	cd, ok := tr.Codec.(aacparser.CodecData)
 	if !ok {
 		return report.Errorf(report.ErrInconsistent, "aac codec")

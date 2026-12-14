@@ -66,6 +66,16 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		rep.Truncated = true
 		return rep, report.Errorf(report.ErrCanceled, "canceled")
 	}
+	if tree.ImageBrand != "" {
+		wipe(dst)
+		rep.Warnings = dedupe(warningsOf(tree))
+		return rep, report.Errorf(report.ErrNothingKept, "this is a HEIF image, not a movie: %s", tree.ImageBrand)
+	}
+	if report.Has(tree.Warnings, report.WarnBoxTooDeep) && tree.Moov == nil && len(tree.Mdat) == 0 && len(tree.Moof) == 0 {
+		wipe(dst)
+		rep.Warnings = dedupe(warningsOf(tree))
+		return rep, report.Errorf(report.ErrNothingKept, "the box tree is too deep or too wide")
+	}
 	if len(tree.Mdat) == 0 && len(tree.Moof) == 0 && tree.Moov != nil {
 		wipe(dst)
 		rep.Warnings = dedupe(warningsOf(tree))
@@ -82,6 +92,9 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		msg := built.Media.Refusal
 		if msg == "" {
 			msg = "nothing playable remains"
+		}
+		if report.Has(rep.Warnings, report.WarnBoxTooDeep) {
+			msg = "the box tree is too deep or too wide"
 		}
 		return rep, report.Errorf(report.ErrNothingKept, "%s", msg)
 	}
