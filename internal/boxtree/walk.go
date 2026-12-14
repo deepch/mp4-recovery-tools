@@ -77,6 +77,9 @@ func Walk(r io.ReaderAt, size int64, opt Options) (*Tree, error) {
 	if err := t.parseTyped(r); err != nil {
 		return t, err
 	}
+	t.noteTail(r, size)
+	t.noteFree()
+	t.noteBrand(r)
 	return t, nil
 }
 
@@ -99,6 +102,10 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 				if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
 					return nodes, err
 				}
+				break
+			}
+			// Bytes after the last real box are a tail, not a hole in the middle.
+			if len(nodes) > 0 && findKnown(r, pos, end) < 0 {
 				break
 			}
 			if gap < 0 {
@@ -269,23 +276,7 @@ func (t *Tree) classify() {
 }
 
 func (t *Tree) parseTyped(r io.ReaderAt) error {
-	if t.Moov == nil {
-		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovMissing})
-	} else if complete(t.Moov) {
-		b, err := readSpan(r, t.Moov.Offset, t.Moov.Actual)
-		if err != nil {
-			t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovTruncated, Offset: t.Moov.Offset})
-		} else {
-			m := &mp4io.Movie{}
-			if _, err := m.Unmarshal(b, int(t.Moov.Offset)); err != nil {
-				t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovTruncated, Offset: t.Moov.Offset})
-			} else {
-				t.Movie = m
-			}
-		}
-	} else if t.Moov.Truncated || t.Moov.Err != "" {
-		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovTruncated, Offset: t.Moov.Offset})
-	}
+	t.chooseMoov(r)
 	for _, n := range t.Moof {
 		fr := Frag{Node: n}
 		if complete(n) {

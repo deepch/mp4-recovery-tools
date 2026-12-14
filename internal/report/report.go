@@ -34,6 +34,14 @@ const (
 	WarnAACConfigMissing        = "aac_config_missing"
 	WarnAACConfigChanged        = "aac_config_changed"
 	WarnExternalData            = "external_data"
+	WarnBrandMissing            = "brand_missing"
+	WarnBrandTruncated          = "brand_truncated"
+	WarnBrandSubstituted        = "brand_substituted"
+	WarnMoovDuplicate           = "moov_duplicate"
+	WarnSttsBad                 = "stts_bad"
+	WarnFreeSkip                = "free_skip"
+	WarnTailExtra               = "tail_extra"
+	WarnAVCCBuilt               = "avcc_built"
 )
 
 // CodeError is the engine error. Callers show Code, not a free-form contract.

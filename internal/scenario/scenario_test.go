@@ -118,6 +118,14 @@ func scenarios(seed []byte) []scenario {
 		{"stco-bad", func(t *testing.T) { stcoOutOfRange(t, seed) }},
 		{"co64-bad", func(t *testing.T) { co64Offsets(t, seed) }},
 		{"encrypt-senc-pssh", func(t *testing.T) { encryptPSSH(t, seed) }},
+		{"ftyp-missing", func(t *testing.T) { ftypMissing(t, seed) }},
+		{"ftyp-truncated", func(t *testing.T) { ftypTruncated(t, seed) }},
+		{"ftyp-zeroed", func(t *testing.T) { ftypZeroed(t, seed) }},
+		{"moov-duplicate", func(t *testing.T) { moovDuplicate(t, seed) }},
+		{"stts-bad", func(t *testing.T) { sttsBad(t, seed) }},
+		{"free-skip-junk", func(t *testing.T) { freeSkipJunk(t, seed) }},
+		{"tail-extra", func(t *testing.T) { tailExtra(t, seed) }},
+		{"avcc-missing", func(t *testing.T) { avccMissing(t, seed) }},
 	}
 }
 
