@@ -25,3 +25,13 @@ The container is read and written with [github.com/deepch/vdk/format/mp4](https:
 The repository is up. Architecture, the repair-scenario catalog, the library notes, and the service preview are in review. The domain is not chosen yet.
 
 License: MIT.
+
+## Commands
+
+`mp4recover repair broken.mp4 -o fixed.mp4` builds a new progressive MP4. Text goes to stdout. `--report report.json` also writes JSON, and `--report -` writes only JSON to stdout.
+
+`mp4recover probe broken.mp4` prints the kind and the warnings and does not create a file.
+
+`mp4recover version` prints the version.
+
+The service starts as `mp4recover-svc` and listens on `MP4RECOVER_ADDR` (default `:8080`).
