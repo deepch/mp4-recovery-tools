@@ -587,6 +587,104 @@ func firstVideoSample(b []byte) (int, hit, bool) {
 	return off, stsz, true
 }
 
+func moovLast(b []byte) ([]byte, error) {
+	f := boxSlice(b, "ftyp")
+	m := boxSlice(b, "mdat")
+	o := boxSlice(b, "moov")
+	if f == nil || m == nil || o == nil {
+		return nil, errMissing("boxes")
+	}
+	mdat, ok := findType(b, "mdat")
+	if !ok {
+		return nil, errMissing("mdat")
+	}
+	out := make([]byte, 0, len(f)+len(m)+len(o))
+	out = append(out, f...)
+	out = append(out, m...)
+	out = append(out, o...)
+	delta := int64(len(f)+mdat.hdr) - int64(mdat.off+mdat.hdr)
+	addAbs(out, 0, delta)
+	return out, nil
+}
+
+func setTopSize(b []byte, typ string, size uint32) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := findType(out, typ)
+	if !ok || h.hdr != 8 {
+		return nil, errMissing(typ)
+	}
+	binary.BigEndian.PutUint32(out[h.off:], size)
+	return out, nil
+}
+
+func patchVideoCtts(b []byte, count, offset uint32) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := videoBox(out, "ctts")
+	if !ok || h.size < 24 {
+		return nil, errMissing("ctts")
+	}
+	if binary.BigEndian.Uint32(out[h.off+12:]) != 1 {
+		return nil, errMissing("ctts")
+	}
+	out[h.off+8] = 0
+	binary.BigEndian.PutUint32(out[h.off+16:], count)
+	binary.BigEndian.PutUint32(out[h.off+20:], offset)
+	return out, nil
+}
+
+func setVideoStss(b []byte, v uint32) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := videoBox(out, "stss")
+	if !ok || h.size < 20 {
+		return nil, errMissing("stss")
+	}
+	if binary.BigEndian.Uint32(out[h.off+12:]) != 1 {
+		return nil, errMissing("stss")
+	}
+	binary.BigEndian.PutUint32(out[h.off+16:], v)
+	return out, nil
+}
+
+func patchFirstVideoStsc(b []byte) ([]byte, error) {
+	out := append([]byte{}, b...)
+	h, ok := videoBox(out, "stsc")
+	if !ok || h.size < 28 {
+		return nil, errMissing("stsc")
+	}
+	binary.BigEndian.PutUint32(out[h.off+16:], 5)
+	binary.BigEndian.PutUint32(out[h.off+20:], 0)
+	binary.BigEndian.PutUint32(out[h.off+24:], 0)
+	return out, nil
+}
+
+func constantVideoStsz(b []byte) ([]byte, error) {
+	b = append([]byte{}, b...)
+	h, ok := videoBox(b, "stsz")
+	if !ok || h.size < 24 {
+		return nil, errMissing("stsz")
+	}
+	if binary.BigEndian.Uint32(b[h.off+12:]) != 0 {
+		return nil, errMissing("stsz")
+	}
+	count := binary.BigEndian.Uint32(b[h.off+16:])
+	neu := make([]byte, 20)
+	binary.BigEndian.PutUint32(neu[0:], 20)
+	copy(neu[4:], "stsz")
+	copy(neu[8:12], b[h.off+8:h.off+12])
+	binary.BigEndian.PutUint32(neu[12:], 1)
+	binary.BigEndian.PutUint32(neu[16:], count)
+	return replaceRange(b, h.off, h.size, neu), nil
+}
+
+func dropMdat(b []byte) ([]byte, error) {
+	b = append([]byte{}, b...)
+	h, ok := findType(b, "mdat")
+	if !ok {
+		return nil, errMissing("mdat")
+	}
+	return replaceRange(b, h.off, h.size, nil), nil
+}
+
 type missingBox string
 
 func (e missingBox) Error() string { return "missing " + string(e) }

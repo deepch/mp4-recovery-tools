@@ -30,9 +30,15 @@ func Apply(m salvage.Media, tree *boxtree.Tree, inputSize int64) Result {
 		tr.Timescale = int(scale)
 		for s := range tr.Samples {
 			sm := &tr.Samples[s]
+			rawCtts := sm.CttsTicks
 			if sm.TimeKnown && sm.Ticks > 0 && sm.Timescale > 0 {
-				sm.CttsTicks = rescale(sm.CttsTicks, int64(sm.Timescale), scale)
+				if !sm.CttsFixed {
+					sm.CttsTicks = rescale(sm.CttsTicks, int64(sm.Timescale), scale)
+				}
 				sm.Ticks = rescale(sm.Ticks, int64(sm.Timescale), scale)
+				if sm.CttsFixed {
+					sm.CttsTicks = rawCtts
+				}
 			} else {
 				sm.Ticks = def
 				sm.CttsTicks = 0
