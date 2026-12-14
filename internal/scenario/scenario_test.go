@@ -134,6 +134,14 @@ func scenarios(seed []byte) []scenario {
 		{"stsz-bad", func(t *testing.T) { stszBad(t, seed) }},
 		{"mdat-missing", func(t *testing.T) { mdatMissing(t, seed) }},
 		{"moov-before-mdat", func(t *testing.T) { moovBeforeMdat(t, seed) }},
+		{"duration-mismatch", func(t *testing.T) { durationMismatch(t, seed) }},
+		{"largesize-64", func(t *testing.T) { largesize64(t, seed) }},
+		{"mdat-size-zero", func(t *testing.T) { mdatSizeZero(t, seed) }},
+		{"unknown-box-policy", func(t *testing.T) { unknownBoxPolicy(t, seed) }},
+		{"uuid-policy", func(t *testing.T) { uuidPolicy(t, seed) }},
+		{"track-video-only", func(t *testing.T) { trackVideoOnly(t, seed) }},
+		{"track-audio-only", func(t *testing.T) { trackAudioOnly(t, seed) }},
+		{"track-video-aac", func(t *testing.T) { trackVideoAAC(t, seed) }},
 	}
 }
 

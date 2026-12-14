@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"bytes"
 	"encoding/binary"
 )
 
@@ -574,6 +575,20 @@ func videoTrak(b []byte) (hit, bool) {
 	return hit{}, false
 }
 
+func audioTrak(b []byte) (hit, bool) {
+	for _, h := range scanBoxes(b) {
+		if h.typ != "trak" {
+			continue
+		}
+		for _, c := range scanBoxes(b) {
+			if c.typ == "smhd" && c.off >= h.off && c.off < h.off+h.size {
+				return h, true
+			}
+		}
+	}
+	return hit{}, false
+}
+
 func firstVideoSample(b []byte) (int, hit, bool) {
 	stco, ok := videoBox(b, "stco")
 	stsz, szOK := videoBox(b, "stsz")
@@ -674,6 +689,89 @@ func constantVideoStsz(b []byte) ([]byte, error) {
 	binary.BigEndian.PutUint32(neu[12:], 1)
 	binary.BigEndian.PutUint32(neu[16:], count)
 	return replaceRange(b, h.off, h.size, neu), nil
+}
+
+func setMovieDurations(b []byte, dur uint32) ([]byte, error) {
+	out := append([]byte{}, b...)
+	n := 0
+	for _, h := range scanBoxes(out) {
+		switch h.typ {
+		case "mvhd":
+			if err := putDuration(out, h, 24, dur); err != nil {
+				return nil, err
+			}
+			n++
+		case "tkhd":
+			if err := putDuration(out, h, 28, dur); err != nil {
+				return nil, err
+			}
+			n++
+		}
+	}
+	if n < 3 {
+		return nil, errMissing("duration")
+	}
+	return out, nil
+}
+
+func putDuration(b []byte, h hit, field int, dur uint32) error {
+	if h.off+8 >= len(b) || b[h.off+8] != 0 {
+		return errMissing(h.typ)
+	}
+	at := h.off + field
+	if at+4 > h.off+h.size || at+4 > len(b) {
+		return errMissing(h.typ)
+	}
+	binary.BigEndian.PutUint32(b[at:], dur)
+	return nil
+}
+
+func dropTrak(b []byte, video bool) ([]byte, error) {
+	b = append([]byte{}, b...)
+	var h hit
+	var ok bool
+	if video {
+		h, ok = videoTrak(b)
+	} else {
+		h, ok = audioTrak(b)
+	}
+	if !ok {
+		return nil, errMissing("trak")
+	}
+	return replaceRange(b, h.off, h.size, nil), nil
+}
+
+func findEsds(b []byte) (hit, bool) {
+	trak, ok := audioTrak(b)
+	if !ok || trak.off+trak.size > len(b) {
+		return hit{}, false
+	}
+	region := b[trak.off : trak.off+trak.size]
+	rel := 0
+	for {
+		i := bytes.Index(region[rel:], []byte("esds"))
+		if i < 0 {
+			return hit{}, false
+		}
+		at := rel + i
+		if at >= 4 {
+			sz := int(binary.BigEndian.Uint32(region[at-4:]))
+			off := trak.off + at - 4
+			if sz >= 8 && off >= trak.off && off+sz <= trak.off+trak.size {
+				return hit{off: off, size: sz, hdr: 8, typ: "esds"}, true
+			}
+		}
+		rel = at + 4
+	}
+}
+
+func dropEsds(b []byte) ([]byte, error) {
+	b = append([]byte{}, b...)
+	h, ok := findEsds(b)
+	if !ok {
+		return nil, errMissing("esds")
+	}
+	return replaceRange(b, h.off, h.size, nil), nil
 }
 
 func dropMdat(b []byte) ([]byte, error) {

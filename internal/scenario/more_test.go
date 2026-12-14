@@ -369,20 +369,6 @@ func trackPayload(b []byte, video bool) []byte {
 	return out
 }
 
-func audioTrak(b []byte) (hit, bool) {
-	for _, h := range scanBoxes(b) {
-		if h.typ != "trak" {
-			continue
-		}
-		for _, c := range scanBoxes(b) {
-			if c.typ == "smhd" && c.off >= h.off && c.off < h.off+h.size {
-				return h, true
-			}
-		}
-	}
-	return hit{}, false
-}
-
 func boxIn(b []byte, parent hit, typ string) (hit, bool) {
 	for _, h := range scanBoxes(b) {
 		if h.typ == typ && h.off >= parent.off && h.off < parent.off+parent.size {

@@ -48,10 +48,12 @@ type Track struct {
 }
 
 // Media is the salvage result. EncryptedOnly is set when every track was encrypted.
+// UUIDs are top-level uuid boxes that do not overlap mdat, kept byte for byte.
 type Media struct {
 	Tracks        []Track
 	Warnings      []report.Warning
 	EncryptedOnly bool
+	UUIDs         [][]byte
 }
 
 // Collect reads sample bytes for the boxes tree walked.
@@ -61,6 +63,7 @@ func Collect(r io.ReaderAt, size int64, tree *boxtree.Tree) Media {
 		return Media{}
 	}
 	c.collect()
+	c.out.UUIDs = tree.UUIDs
 	return c.out
 }
 
@@ -73,6 +76,13 @@ type collector struct {
 
 func (c *collector) warn(code string, detail string) {
 	c.out.Warnings = append(c.out.Warnings, report.Warning{Code: code, Detail: detail})
+}
+
+func (c *collector) removed(kind string) {
+	switch kind {
+	case "audio", "video":
+		c.warn(report.WarnTrackRemoved, "removed "+kind)
+	}
 }
 
 func (c *collector) collect() {
@@ -180,6 +190,7 @@ func (c *collector) fromMovie() {
 		}
 		if info.unsupported {
 			c.warn(report.WarnCodecUnsupported, info.detail)
+			c.removed(info.kind)
 			continue
 		}
 		samples, dropped, inconsistent, writeCtts := c.tableSamples(tr, node, info)
@@ -204,6 +215,7 @@ func (c *collector) fromMovie() {
 			samples = nil
 		}
 		if len(samples) == 0 {
+			c.removed(info.kind)
 			continue
 		}
 		c.out.Tracks = append(c.out.Tracks, Track{
@@ -318,6 +330,8 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 			if fourcc == "" {
 				fourcc = "unknown"
 			}
+			info.fourcc = fourcc
+			info.kind = kind
 			info.unsupported = true
 			info.detail = fourcc
 			return info, true
