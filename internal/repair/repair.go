@@ -66,6 +66,11 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		rep.Truncated = true
 		return rep, report.Errorf(report.ErrCanceled, "canceled")
 	}
+	if len(tree.Mdat) == 0 && len(tree.Moof) == 0 && tree.Moov != nil {
+		wipe(dst)
+		rep.Warnings = dedupe(warningsOf(tree))
+		return rep, report.Errorf(report.ErrNothingKept, "there is no mdat box")
+	}
 	media := salvage.Collect(r, size, tree)
 	built := rebuild.Apply(media, tree, size)
 	rep = fill(origSize, tree, built)

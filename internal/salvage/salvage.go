@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/deepch/mp4-recovery-tools/internal/boxtree"
@@ -31,6 +32,7 @@ type Sample struct {
 	Ticks          int64
 	Timescale      int32
 	CttsTicks      int64
+	CttsFixed      bool
 }
 
 // Track is one playable track. FourCC is the fourcc that will be written.
@@ -42,6 +44,7 @@ type Track struct {
 	Dropped    int
 	Timescale  int
 	FrameTicks int64
+	WriteCtts  bool
 }
 
 // Media is the salvage result. EncryptedOnly is set when every track was encrypted.
@@ -179,7 +182,7 @@ func (c *collector) fromMovie() {
 			c.warn(report.WarnCodecUnsupported, info.detail)
 			continue
 		}
-		samples, dropped, inconsistent := c.tableSamples(tr, node, info)
+		samples, dropped, inconsistent, writeCtts := c.tableSamples(tr, node, info)
 		if inconsistent {
 			c.warn(report.WarnSampleTableInconsistent, info.fourcc)
 		}
@@ -211,6 +214,7 @@ func (c *collector) fromMovie() {
 			Dropped:    dropped,
 			Timescale:  int(info.timescale),
 			FrameTicks: info.frameTicks,
+			WriteCtts:  writeCtts,
 		})
 	}
 	c.out.EncryptedOnly = seen > 0 && enc == seen
@@ -285,7 +289,7 @@ type entryInfo struct {
 	detail      string
 	timescale   int32
 	frameTicks  int64
-	sync        map[int]bool
+	syncEntries []uint32
 	hasSync     bool
 	recoverAVCC bool
 }
@@ -325,33 +329,50 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 	}
 	if st := sampleTable(tr); st != nil && st.SyncSample != nil {
 		info.hasSync = true
-		info.sync = map[int]bool{}
-		for _, n := range st.SyncSample.Entries {
-			info.sync[int(n)] = true
-		}
+		info.syncEntries = append([]uint32{}, st.SyncSample.Entries...)
 	}
 	return info, true
 }
 
-func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entryInfo) ([]Sample, int, bool) {
+func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entryInfo) ([]Sample, int, bool, bool) {
 	st := sampleTable(tr)
 	if st == nil || st.SampleToChunk == nil || len(st.SampleToChunk.Entries) == 0 {
-		return nil, 0, true
+		return nil, 0, true, false
 	}
 	sizes, ok := c.sizes(st, node)
 	if !ok || len(sizes) == 0 {
-		return nil, 0, true
+		return nil, 0, true, false
 	}
 	chunks, ok := c.chunks(st, node)
 	if !ok || len(chunks) == 0 {
-		return nil, 0, true
+		return nil, 0, true, false
 	}
-	locs, inconsistent := locate(chunks, st.SampleToChunk.Entries, sizes)
+	if c.constantFalse(st, chunks) && (info.fourcc == "avc1" || info.fourcc == "hvc1") {
+		if neu, ok := c.sizesFromNAL(chunks, info.fourcc); ok {
+			c.warn(report.WarnStszBad, fmt.Sprintf("rewrote %d sizes", len(neu)))
+			sizes = neu
+		}
+	}
+	locs, inconsistent := c.place(chunks, st.SampleToChunk.Entries, sizes)
 	if len(locs) == 0 {
-		return nil, 0, true
+		return nil, 0, true, false
 	}
 	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)))
-	ctts := expandCtts(st.CompositionOffset, len(sizes))
+	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes))
+	useNAL := !info.hasSync
+	syncMap := map[int]bool{}
+	if info.hasSync {
+		fixed, rebuild := normalizeSync(info.syncEntries, len(sizes))
+		if rebuild {
+			c.warn(report.WarnStssBad, "rebuilt from nal types")
+			useNAL = true
+		} else {
+			syncMap = fixed
+			if syncDirty(info.syncEntries) {
+				c.warn(report.WarnStssBad, "sorted sync samples")
+			}
+		}
+	}
 	var samples []Sample
 	dropped := 0
 	var clock int64
@@ -368,8 +389,8 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 		}
 		buf = normalize(buf, info.kind)
 		s := Sample{Data: buf, Timescale: info.timescale}
-		if info.hasSync {
-			s.Keyframe = info.sync[loc.index+1]
+		if !useNAL {
+			s.Keyframe = syncMap[loc.index+1]
 		} else if info.kind == "video" {
 			s.Keyframe = keyframeNAL(buf, info.fourcc)
 		}
@@ -380,8 +401,9 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 			s.DecodeTime = ticksToDur(clock, int64(info.timescale))
 			clock += s.Ticks
 		}
-		if loc.index < len(ctts) {
-			s.CttsTicks = int64(ctts[loc.index])
+		if writeCtts && loc.index < len(ctts) {
+			s.CttsTicks = ctts[loc.index]
+			s.CttsFixed = cttsFixed
 			if info.timescale > 0 {
 				s.CompositionOff = ticksToDur(s.CttsTicks, int64(info.timescale))
 			}
@@ -391,7 +413,266 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	if len(locs) != len(sizes) {
 		inconsistent = true
 	}
-	return samples, dropped, inconsistent
+	return samples, dropped, inconsistent, writeCtts
+}
+
+func (c *collector) place(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
+	if stscAgrees(entries, len(chunks), len(sizes)) {
+		return locate(chunks, entries, sizes)
+	}
+	if locs, ok := c.packSizes(chunks, sizes); ok {
+		c.warn(report.WarnStscBad, "stsc was rebuilt")
+		return locs, false
+	}
+	locs, _ := locate(chunks, entries, sizes)
+	return locs, true
+}
+
+func stscAgrees(entries []mp4io.SampleToChunkEntry, nChunks, nSizes int) bool {
+	if len(entries) == 0 || nChunks == 0 || entries[0].FirstChunk != 1 {
+		return false
+	}
+	covered := 0
+	sum := 0
+	var prev uint32
+	for i, e := range entries {
+		if e.FirstChunk < 1 || e.SamplesPerChunk == 0 || e.SampleDescId == 0 {
+			return false
+		}
+		if i > 0 && e.FirstChunk <= prev {
+			return false
+		}
+		end := nChunks + 1
+		if i+1 < len(entries) {
+			end = int(entries[i+1].FirstChunk)
+		}
+		if end <= int(e.FirstChunk) {
+			return false
+		}
+		for c := int(e.FirstChunk); c < end && c <= nChunks; c++ {
+			covered++
+			sum += int(e.SamplesPerChunk)
+		}
+		prev = e.FirstChunk
+	}
+	return covered == nChunks && sum == nSizes
+}
+
+func (c *collector) packSizes(chunks []int64, sizes []uint32) ([]located, bool) {
+	bounds := c.chunkBounds(chunks)
+	var out []located
+	si := 0
+	for _, off := range chunks {
+		end := nextAbove(bounds, off)
+		if end <= off {
+			return nil, false
+		}
+		remain := end - off
+		pos := off
+		for remain > 0 {
+			if si >= len(sizes) {
+				return nil, false
+			}
+			sz := int64(sizes[si])
+			if sz <= 0 || sz > remain {
+				return nil, false
+			}
+			out = append(out, located{off: pos, size: sizes[si], index: si})
+			pos += sz
+			remain -= sz
+			si++
+		}
+	}
+	if si != len(sizes) {
+		return nil, false
+	}
+	return out, true
+}
+
+func (c *collector) chunkBounds(chunks []int64) []int64 {
+	var bounds []int64
+	if c.tree != nil && c.tree.Movie != nil {
+		for _, tr := range c.tree.Movie.Tracks {
+			st := sampleTable(tr)
+			if st == nil || st.ChunkOffset == nil {
+				continue
+			}
+			for _, off := range st.ChunkOffset.Entries {
+				bounds = append(bounds, int64(off))
+			}
+		}
+	}
+	bounds = append(bounds, chunks...)
+	if c.tree != nil {
+		for _, m := range c.tree.Mdat {
+			bounds = append(bounds, m.Offset+m.Actual)
+		}
+	}
+	sort.Slice(bounds, func(i, j int) bool { return bounds[i] < bounds[j] })
+	return bounds
+}
+
+func nextAbove(bounds []int64, off int64) int64 {
+	next := int64(-1)
+	for _, b := range bounds {
+		if b > off && (next < 0 || b < next) {
+			next = b
+		}
+	}
+	return next
+}
+
+func (c *collector) constantFalse(st *mp4io.SampleTable, chunks []int64) bool {
+	if st == nil || st.SampleSize == nil || st.SampleSize.SampleSize == 0 {
+		return false
+	}
+	if st.SampleSize.SampleSize < 8 || len(chunks) == 0 {
+		return true
+	}
+	var buf [4]byte
+	if _, err := c.r.ReadAt(buf[:], chunks[0]); err != nil {
+		return true
+	}
+	n := binary.BigEndian.Uint32(buf[:])
+	return n+4 != st.SampleSize.SampleSize
+}
+
+func (c *collector) sizesFromNAL(chunks []int64, fourcc string) ([]uint32, bool) {
+	bounds := c.chunkBounds(chunks)
+	var sizes []uint32
+	for _, off := range chunks {
+		end := nextAbove(bounds, off)
+		if end <= off {
+			return nil, false
+		}
+		body, err := readExact(c.r, off, end-off)
+		if err != nil {
+			return nil, false
+		}
+		part, ok := accessUnits(body, fourcc)
+		if !ok {
+			return nil, false
+		}
+		sizes = append(sizes, part...)
+	}
+	if len(sizes) == 0 {
+		return nil, false
+	}
+	return sizes, true
+}
+
+func accessUnits(body []byte, fourcc string) ([]uint32, bool) {
+	nals := splitLenPrefixed(body, 4)
+	if len(nals) == 0 {
+		return nil, false
+	}
+	var sizes []uint32
+	var cur uint32
+	var sum uint32
+	for _, nal := range nals {
+		sz := uint32(len(nal) + 4)
+		cur += sz
+		sum += sz
+		if vclNAL(nal, fourcc) {
+			sizes = append(sizes, cur)
+			cur = 0
+		}
+	}
+	if cur != 0 {
+		if len(sizes) == 0 {
+			return nil, false
+		}
+		sizes[len(sizes)-1] += cur
+	}
+	if len(sizes) == 0 || sum != uint32(len(body)) {
+		return nil, false
+	}
+	return sizes, true
+}
+
+func vclNAL(nal []byte, fourcc string) bool {
+	if len(nal) == 0 {
+		return false
+	}
+	if fourcc == "hvc1" || fourcc == "hev1" {
+		t := (nal[0] >> 1) & 0x3f
+		return t <= 31
+	}
+	t := nal[0] & 0x1f
+	return t >= 1 && t <= 5
+}
+
+func (c *collector) repairCtts(st *mp4io.CompositionOffset, n int) ([]int64, bool, bool) {
+	if st == nil || n == 0 {
+		return nil, false, false
+	}
+	var sum uint64
+	high := false
+	for _, e := range st.Entries {
+		sum += uint64(e.Count)
+		if e.Offset&0x80000000 != 0 {
+			high = true
+		}
+	}
+	if sum != uint64(n) {
+		c.warn(report.WarnCttsBad, "ctts was dropped, picture order follows decode order")
+		return nil, false, false
+	}
+	fixed := st.Version == 0 && high
+	var out []int64
+	for _, e := range st.Entries {
+		for i := uint32(0); i < e.Count && len(out) < n; i++ {
+			if fixed {
+				out = append(out, int64(int32(e.Offset)))
+				continue
+			}
+			out = append(out, int64(e.Offset))
+		}
+	}
+	if len(out) != n {
+		c.warn(report.WarnCttsBad, "ctts was dropped, picture order follows decode order")
+		return nil, false, false
+	}
+	if fixed {
+		c.warn(report.WarnCttsBad, "version 1")
+	}
+	return out, true, fixed
+}
+
+func normalizeSync(entries []uint32, n int) (map[int]bool, bool) {
+	if len(entries) == 0 {
+		return map[int]bool{}, false
+	}
+	for _, e := range entries {
+		if e < 1 || int(e) > n {
+			return nil, true
+		}
+	}
+	sorted := append([]uint32{}, entries...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	out := map[int]bool{}
+	var prev uint32
+	for i, e := range sorted {
+		if i > 0 && e == prev {
+			continue
+		}
+		out[int(e)] = true
+		prev = e
+	}
+	return out, false
+}
+
+func syncDirty(entries []uint32) bool {
+	seen := map[uint32]bool{}
+	var prev uint32
+	for i, e := range entries {
+		if seen[e] || (i > 0 && e <= prev) {
+			return true
+		}
+		seen[e] = true
+		prev = e
+	}
+	return false
 }
 
 func ticksToDur(ticks, scale int64) time.Duration {
@@ -574,19 +855,6 @@ func expandStts(st *mp4io.TimeToSample, n int) []uint32 {
 	for _, e := range st.Entries {
 		for i := uint32(0); i < e.Count && len(d) < n; i++ {
 			d = append(d, e.Duration)
-		}
-	}
-	return d
-}
-
-func expandCtts(st *mp4io.CompositionOffset, n int) []uint32 {
-	if st == nil {
-		return nil
-	}
-	var d []uint32
-	for _, e := range st.Entries {
-		for i := uint32(0); i < e.Count && len(d) < n; i++ {
-			d = append(d, e.Offset)
 		}
 	}
 	return d

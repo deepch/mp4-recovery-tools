@@ -42,6 +42,12 @@ const (
 	WarnFreeSkip                = "free_skip"
 	WarnTailExtra               = "tail_extra"
 	WarnAVCCBuilt               = "avcc_built"
+	WarnBoxSizeWrong            = "box_size_wrong"
+	WarnBoxSizeZero             = "box_size_zero"
+	WarnCttsBad                 = "ctts_bad"
+	WarnStscBad                 = "stsc_bad"
+	WarnStssBad                 = "stss_bad"
+	WarnStszBad                 = "stsz_bad"
 )
 
 // CodeError is the engine error. Callers show Code, not a free-form contract.

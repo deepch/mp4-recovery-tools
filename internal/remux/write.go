@@ -210,7 +210,12 @@ func track(tr salvage.Track, offs []uint32, movieDur int64) (*mp4io.Track, error
 		}
 		tk.Media.Info.Video = &mp4io.VideoMediaInfo{Flags: 0x000001}
 		tk.Media.Info.Sample.SyncSample = &mp4io.SyncSample{Entries: sync(tr.Samples)}
-		tk.Media.Info.Sample.CompositionOffset = &mp4io.CompositionOffset{Entries: ctts(tr.Samples)}
+		if tr.WriteCtts {
+			tk.Media.Info.Sample.CompositionOffset = &mp4io.CompositionOffset{
+				Version: cttsVersion(tr.Samples),
+				Entries: ctts(tr.Samples),
+			}
+		}
 		if err := fillVideo(tk.Media.Info.Sample.SampleDesc, tr); err != nil {
 			return nil, err
 		}
@@ -311,6 +316,15 @@ func runLength(samples []salvage.Sample) []mp4io.TimeToSampleEntry {
 		out[len(out)-1].Count++
 	}
 	return out
+}
+
+func cttsVersion(samples []salvage.Sample) uint8 {
+	for _, s := range samples {
+		if s.CttsTicks < 0 {
+			return 1
+		}
+	}
+	return 0
 }
 
 func ctts(samples []salvage.Sample) []mp4io.CompositionOffsetEntry {

@@ -3,6 +3,7 @@ package boxtree
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 
 	"github.com/deepch/mp4-recovery-tools/internal/identify"
@@ -151,17 +152,23 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 		}
 		switch {
 		case h.size == 0:
-			cand := findKnown(r, pos+int64(h.hdr), end)
+			cand := findPlausible(r, pos+int64(h.hdr), end)
 			if cand < 0 {
 				n.Declared = end - pos
 				n.Actual = n.Declared
 			} else {
-				n.Declared = 0
+				// The size field stays 0 on disk. Declared matches the repaired
+				// span so a moov that ends on the next real box can still be read.
 				n.Actual = cand - pos
-				n.Err = report.WarnBadBoxSize
+				n.Declared = n.Actual
 				if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
 					return nodes, err
 				}
+				t.Warnings = append(t.Warnings, report.Warning{
+					Code:   report.WarnBoxSizeZero,
+					Offset: pos,
+					Detail: fmt.Sprintf("declared 0, found %d", n.Actual),
+				})
 			}
 		case h.over:
 			if top {
@@ -200,6 +207,11 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 			}
 		default:
 			n.Actual = h.size
+			if top {
+				if err := t.correctSize(r, n, h, pos, end); err != nil {
+					return nodes, err
+				}
+			}
 		}
 		if n.Actual < int64(n.HeaderLen) {
 			n.Actual = int64(n.HeaderLen)
@@ -410,6 +422,29 @@ var recoveryCC = map[[4]byte]struct{}{
 	four("free"): {}, four("sidx"): {},
 }
 
+// correctSize moves a top-level boundary when the size field does not meet
+// the next real box. The declared size still fits in the file.
+func (t *Tree) correctSize(r io.ReaderAt, n *Node, h header, pos, end int64) error {
+	if h.size < int64(h.hdr) {
+		return nil
+	}
+	next := pos + h.size
+	if next >= end || knownAt(r, next, end) {
+		return nil
+	}
+	cand := findPlausible(r, pos+int64(h.hdr), end)
+	if cand <= pos || cand == next {
+		return nil
+	}
+	n.Actual = cand - pos
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnBoxSizeWrong,
+		Offset: pos,
+		Detail: fmt.Sprintf("declared %d, found %d", h.size, n.Actual),
+	})
+	return nil
+}
+
 // findKnown looks for a later box with an explicit size. A size of 0 does not count.
 func findKnown(r io.ReaderAt, from, end int64) int64 {
 	return scanHeaders(r, from, end, func(off int64, h header) bool {
@@ -435,6 +470,54 @@ func findRecovery(r io.ReaderAt, from, end int64) int64 {
 		_, ok := readHeader(r, off+h.size, end)
 		return ok
 	})
+}
+
+func findPlausible(r io.ReaderAt, from, end int64) int64 {
+	return scanHeaders(r, from, end, func(off int64, h header) bool {
+		return plausibleHeader(r, off, end, h)
+	})
+}
+
+func knownAt(r io.ReaderAt, off, end int64) bool {
+	h, ok := readHeader(r, off, end)
+	if !ok {
+		return false
+	}
+	_, ok = knownExplicit[h.four]
+	return ok
+}
+
+func plausibleHeader(r io.ReaderAt, off, end int64, h header) bool {
+	if _, ok := knownExplicit[h.four]; !ok || h.size < int64(h.hdr) || h.over {
+		return false
+	}
+	next := off + h.size
+	if next > end {
+		return false
+	}
+	if next < end && !knownAt(r, next, end) {
+		return false
+	}
+	if cc(h.four) == "moov" && !hasMvhd(r, off, h) {
+		return false
+	}
+	return true
+}
+
+func hasMvhd(r io.ReaderAt, off int64, h header) bool {
+	pos := off + int64(h.hdr)
+	limit := off + h.size
+	for pos+8 <= limit && pos < off+int64(h.hdr)+4096 {
+		ch, ok := readHeader(r, pos, limit)
+		if !ok || ch.size < int64(ch.hdr) || pos+ch.size > limit {
+			return false
+		}
+		if cc(ch.four) == "mvhd" {
+			return true
+		}
+		pos += ch.size
+	}
+	return false
 }
 
 func scanHeaders(r io.ReaderAt, from, end int64, accept func(int64, header) bool) int64 {

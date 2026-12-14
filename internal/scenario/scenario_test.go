@@ -126,6 +126,14 @@ func scenarios(seed []byte) []scenario {
 		{"free-skip-junk", func(t *testing.T) { freeSkipJunk(t, seed) }},
 		{"tail-extra", func(t *testing.T) { tailExtra(t, seed) }},
 		{"avcc-missing", func(t *testing.T) { avccMissing(t, seed) }},
+		{"box-size-wrong", func(t *testing.T) { boxSizeWrong(t, seed) }},
+		{"box-size-zero", func(t *testing.T) { boxSizeZero(t, seed) }},
+		{"ctts-bad", func(t *testing.T) { cttsBad(t, seed) }},
+		{"stsc-bad", func(t *testing.T) { stscBad(t, seed) }},
+		{"stss-bad", func(t *testing.T) { stssBad(t, seed) }},
+		{"stsz-bad", func(t *testing.T) { stszBad(t, seed) }},
+		{"mdat-missing", func(t *testing.T) { mdatMissing(t, seed) }},
+		{"moov-before-mdat", func(t *testing.T) { moovBeforeMdat(t, seed) }},
 	}
 }
 
