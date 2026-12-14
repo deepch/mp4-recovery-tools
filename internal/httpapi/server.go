@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,8 @@ type Config struct {
 	TTL            time.Duration
 	Shutdown       time.Duration
 	AllowLocalPath bool
+	// Shell is the value of shell in GET /v1/meta. Empty means server.
+	Shell string
 }
 
 // FromEnv reads MP4RECOVER_* variables.
@@ -124,6 +127,9 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // ListenAndServe binds Addr.
 func (s *Server) ListenAndServe() error { return s.http.ListenAndServe() }
 
+// Serve accepts connections on ln. The desktop process listens on 127.0.0.1:0.
+func (s *Server) Serve(ln net.Listener) error { return s.http.Serve(ln) }
+
 // Shutdown stops new requests and running repairs.
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.http.Shutdown(ctx)
@@ -154,8 +160,12 @@ func (s *Server) routes() {
 }
 
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
+	shell := s.cfg.Shell
+	if shell == "" {
+		shell = "server"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"shell":            "server",
+		"shell":            shell,
 		"allow_local_path": s.cfg.AllowLocalPath,
 		"max_bytes":        s.cfg.MaxBytes,
 	})

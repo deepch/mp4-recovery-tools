@@ -2,8 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,6 +40,63 @@ func TestMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	if body.Shell != "server" || body.AllowLocalPath || body.MaxBytes != 99 {
+		t.Fatalf("%#v", body)
+	}
+}
+
+func TestMetaDesktopShell(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 99, AllowLocalPath: true, Shell: "desktop"})
+	res := get(srv, "/v1/meta")
+	if res.Code != 200 {
+		t.Fatal(res.Code)
+	}
+	var body struct {
+		Shell          string `json:"shell"`
+		AllowLocalPath bool   `json:"allow_local_path"`
+		MaxBytes       int64  `json:"max_bytes"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Shell != "desktop" || !body.AllowLocalPath || body.MaxBytes != 99 {
+		t.Fatalf("%#v", body)
+	}
+}
+
+func TestServeLoopbackShell(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 64, AllowLocalPath: true, Shell: "desktop"})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	res, err := http.Get("http://" + ln.Addr().String() + "/v1/meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d %s", res.StatusCode, raw)
+	}
+	var body struct {
+		Shell          string `json:"shell"`
+		AllowLocalPath bool   `json:"allow_local_path"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Shell != "desktop" || !body.AllowLocalPath {
 		t.Fatalf("%#v", body)
 	}
 }
@@ -106,6 +166,33 @@ func TestPage(t *testing.T) {
 	res := get(srv, "/")
 	if res.Code != 200 || !bytes.Contains(res.Body.Bytes(), []byte("Browse")) {
 		t.Fatalf("served %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestServedPageBrowse(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	res := get(srv, "/")
+	if res.Code != 200 {
+		t.Fatalf("status %d", res.Code)
+	}
+	body := res.Body.String()
+	if !strings.Contains(body, "Browse") {
+		t.Fatal("served page has no Browse")
+	}
+	if strings.Contains(body, "fully restored") {
+		t.Fatal("served page claims a full restore")
+	}
+	if !strings.Contains(body, "Saved in part") || !strings.Contains(body, "Saved") {
+		t.Fatal("served page lost the result headings")
+	}
+	if !strings.Contains(body, `type="file"`) || !strings.Contains(body, "/output") {
+		t.Fatal("server browse or save control is missing")
+	}
+	if !strings.Contains(body, "OpenFile") || !strings.Contains(body, "SaveFile") || !strings.Contains(body, "local_path") {
+		t.Fatal("served page does not call the file dialogs")
+	}
+	if !strings.Contains(body, "/save") {
+		t.Fatal("served page does not post the save")
 	}
 }
 
