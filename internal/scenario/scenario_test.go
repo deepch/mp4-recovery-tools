@@ -150,6 +150,15 @@ func scenarios(seed []byte) []scenario {
 		{"frag-tfhd-trun-broken", func(t *testing.T) { fragTfhdTrunBroken(t, seed) }},
 		{"frag-last-incomplete", func(t *testing.T) { fragLastIncomplete(t, seed) }},
 		{"frag-mfra-missing", func(t *testing.T) { fragMfraMissing(t, seed) }},
+		{"box-oversized", func(t *testing.T) { boxOversized(t, seed) }},
+		{"box-nesting-bomb", func(t *testing.T) { boxNestingBomb(t, seed) }},
+		{"brand-isom", func(t *testing.T) { brandIsom(t, seed) }},
+		{"brand-mp42", func(t *testing.T) { brandMP42(t, seed) }},
+		{"brand-avc1", func(t *testing.T) { brandAVC1(t, seed) }},
+		{"brand-iso5", func(t *testing.T) { brandISO5(t, seed) }},
+		{"brand-dash", func(t *testing.T) { brandDash(t, seed) }},
+		{"track-g711", func(t *testing.T) { trackG711(t, seed) }},
+		{"heif-no-moov", func(t *testing.T) { heifNoMoov(t) }},
 	}
 }
 

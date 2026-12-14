@@ -12,7 +12,10 @@ import (
 )
 
 const (
-	maxDepth    = 64
+	// maxDepth stops a container nest. A real movie fits in about fifteen levels.
+	maxDepth = 32
+	// maxSibling stops one level. Boxes past the limit are not read.
+	maxSibling  = 10000
 	maxTypedBox = 32 << 20
 )
 
@@ -54,6 +57,9 @@ type Tree struct {
 	Movie         *mp4io.Movie
 	Frags         []Frag
 	Kind          identify.Kind
+	Major         string
+	Brands        []string
+	ImageBrand    string
 	TailTruncated bool
 	UUIDs         [][]byte
 }
@@ -96,11 +102,47 @@ func (t *Tree) warn(code string, offset int64, opt Options) error {
 	return nil
 }
 
+func (t *Tree) warnClip(offset, declared, actual int64, opt Options) error {
+	if err := t.warn(report.WarnBadBoxSize, offset, opt); err != nil {
+		return err
+	}
+	t.noteClip(declared, actual)
+	return nil
+}
+
+func (t *Tree) noteClip(declared, actual int64) {
+	if len(t.Warnings) == 0 {
+		return
+	}
+	w := &t.Warnings[len(t.Warnings)-1]
+	if w.Code != report.WarnBadBoxSize || w.Detail != "" {
+		return
+	}
+	w.Detail = fmt.Sprintf("declared %d, actual %d", declared, actual)
+}
+
+func (t *Tree) noteLimit(detail string) {
+	if len(t.Warnings) == 0 {
+		return
+	}
+	w := &t.Warnings[len(t.Warnings)-1]
+	if w.Code == report.WarnBoxTooDeep && w.Detail == "" {
+		w.Detail = detail
+	}
+}
+
 func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Options) ([]*Node, error) {
 	var nodes []*Node
 	pos := start
 	gap := int64(-1)
 	for pos+8 <= end {
+		if len(nodes) >= maxSibling {
+			if err := t.warn(report.WarnBoxTooDeep, pos, opt); err != nil {
+				return nodes, err
+			}
+			t.noteLimit("too wide")
+			break
+		}
 		h, ok := readHeader(r, pos, end)
 		if !ok {
 			if !top {
@@ -149,6 +191,7 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 			if err := t.warn(report.WarnBoxTooDeep, pos, opt); err != nil {
 				return nodes, err
 			}
+			t.noteLimit("depth was cut")
 			nodes = append(nodes, n)
 			t.note(n)
 			pos += n.Actual
@@ -180,14 +223,14 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 				if cand > pos {
 					n.Actual = cand - pos
 					n.Err = report.WarnBadBoxSize
-					if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
+					if err := t.warnClip(pos, h.size, n.Actual, opt); err != nil {
 						return nodes, err
 					}
 				} else {
 					n.Actual = end - pos
 					n.Truncated = true
 					n.Err = report.WarnBadBoxSize
-					if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
+					if err := t.warnClip(pos, h.size, n.Actual, opt); err != nil {
 						return nodes, err
 					}
 					if h.four == four("mdat") {
@@ -200,7 +243,7 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 				n.Actual = end - pos
 				n.Truncated = true
 				n.Err = report.WarnBadBoxSize
-				if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
+				if err := t.warnClip(pos, h.size, n.Actual, opt); err != nil {
 					return nodes, err
 				}
 				if h.four == four("mdat") {
@@ -226,7 +269,7 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 				n.UUID = &id
 			}
 		}
-		if isContainer(h.four) && n.Err != report.WarnBoxTooDeep && n.Actual > int64(n.HeaderLen) {
+		if descend(r, n) && n.Err != report.WarnBoxTooDeep && n.Actual > int64(n.HeaderLen) {
 			kids, err := t.walk(r, pos+int64(n.HeaderLen), pos+n.Actual, depth+1, false, opt)
 			if err != nil {
 				return nodes, err
@@ -292,6 +335,7 @@ func (t *Tree) classify() {
 }
 
 func (t *Tree) parseTyped(r io.ReaderAt) error {
+	t.captureBrands(r)
 	t.chooseMoov(r)
 	for _, n := range t.Moof {
 		fr := Frag{Node: n}
@@ -435,6 +479,31 @@ func isContainer(b [4]byte) bool {
 	default:
 		return false
 	}
+}
+
+// descend walks movie containers. free and skip are walked only when the
+// body starts with a box that fits, so a nest of free boxes stops at the
+// depth limit and ordinary padding stays a leaf.
+func descend(r io.ReaderAt, n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if isContainer(n.FourCC) {
+		return true
+	}
+	if cc(n.FourCC) != "free" && cc(n.FourCC) != "skip" {
+		return false
+	}
+	body := n.Offset + int64(n.HeaderLen)
+	end := n.Offset + n.Actual
+	h, ok := readHeader(r, body, end)
+	if !ok || h.over {
+		return false
+	}
+	if h.size > 0 && body+h.size > end {
+		return false
+	}
+	return true
 }
 
 var knownExplicit = map[[4]byte]struct{}{

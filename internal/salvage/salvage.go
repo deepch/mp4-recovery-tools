@@ -56,6 +56,8 @@ type Media struct {
 	EncryptedOnly bool
 	Refusal       string
 	UUIDs         [][]byte
+	Major         string
+	Brands        []string
 }
 
 // Collect reads sample bytes for the boxes tree walked.
@@ -66,6 +68,10 @@ func Collect(r io.ReaderAt, size int64, tree *boxtree.Tree) Media {
 	}
 	c.collect()
 	c.out.UUIDs = tree.UUIDs
+	c.out.Major = tree.Major
+	if len(tree.Brands) > 0 {
+		c.out.Brands = append([]string{}, tree.Brands...)
+	}
 	return c.out
 }
 
@@ -373,6 +379,9 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 		info.fourcc = fourcc
 		info.kind = kind
 	}
+	if info.fourcc == "ulaw" || info.fourcc == "alaw" {
+		info.frameTicks = 1
+	}
 	if st := sampleTable(tr); st != nil && st.SyncSample != nil {
 		info.hasSync = true
 		info.syncEntries = append([]uint32{}, st.SyncSample.Entries...)
@@ -402,6 +411,13 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	locs, inconsistent := c.place(chunks, st.SampleToChunk.Entries, sizes)
 	if len(locs) == 0 {
 		return nil, 0, true, false
+	}
+	if !c.prefixInside(locs) {
+		if off, ok := c.rawAudioLayout(info.fourcc, st, sizes); ok {
+			chunks = []int64{off}
+			locs, inconsistent = c.place(chunks, st.SampleToChunk.Entries, sizes)
+			c.warn(report.WarnSampleOutOfRange, info.fourcc)
+		}
 	}
 	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)))
 	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes))
@@ -433,7 +449,7 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 			dropped++
 			continue
 		}
-		buf = normalize(buf, info.kind)
+		buf = normalize(buf, info.kind, info.fourcc)
 		s := Sample{Data: buf, Timescale: info.timescale}
 		if !useNAL {
 			s.Keyframe = syncMap[loc.index+1]
@@ -1118,8 +1134,11 @@ func inside(tree *boxtree.Tree, start, size, fileSize int64) bool {
 	return false
 }
 
-func normalize(b []byte, kind string) []byte {
+func normalize(b []byte, kind, fourcc string) []byte {
 	if kind == "audio" {
+		if fourcc == "ulaw" || fourcc == "alaw" {
+			return b
+		}
 		return stripADTS(b)
 	}
 	if kind != "video" {
@@ -1318,6 +1337,9 @@ func codecOf(tr *mp4io.Track) (av.CodecData, string, string, error) {
 	if sd.MP4ADesc != nil {
 		return aacCodec(sd.MP4ADesc)
 	}
+	if sd.G711Desc != nil {
+		return g711Codec(sd.G711Desc)
+	}
 	for _, u := range sd.Unknowns {
 		d, ok := u.(*mp4io.Dummy)
 		if !ok {
@@ -1358,10 +1380,113 @@ func codecOf(tr *mp4io.Track) (av.CodecData, string, string, error) {
 			return nil, tag, "", report.Errorf(report.WarnCodecUnsupported, "%s", tag)
 		}
 	}
-	if sd.G711Desc != nil {
+	return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
+}
+
+func g711Codec(d *mp4io.G711Desc) (av.CodecData, string, string, error) {
+	if d == nil {
 		return nil, "g711", "audio", report.Errorf(report.WarnCodecUnsupported, "g711")
 	}
-	return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
+	law := av.PCM_MULAW
+	name := "ulaw"
+	switch d.Format {
+	case mp4io.ULAW:
+		law = av.PCM_MULAW
+		name = "ulaw"
+	case mp4io.ALAW:
+		law = av.PCM_ALAW
+		name = "alaw"
+	default:
+		return nil, "g711", "audio", report.Errorf(report.WarnCodecUnsupported, "g711")
+	}
+	rate := int(d.SampleRate)
+	if rate <= 0 {
+		rate = 8000
+	}
+	ch := int(d.NumberOfChannels)
+	if ch <= 0 {
+		ch = 1
+	}
+	return g711Audio{law: law, rate: rate, ch: ch}, name, "audio", nil
+}
+
+type g711Audio struct {
+	law  av.CodecType
+	rate int
+	ch   int
+}
+
+func (g g711Audio) Type() av.CodecType { return g.law }
+
+func (g g711Audio) SampleFormat() av.SampleFormat { return av.U8 }
+
+func (g g711Audio) SampleRate() int {
+	if g.rate > 0 {
+		return g.rate
+	}
+	return 8000
+}
+
+func (g g711Audio) ChannelLayout() av.ChannelLayout {
+	if g.ch >= 2 {
+		return av.CH_STEREO
+	}
+	return av.CH_MONO
+}
+
+func (g g711Audio) PacketDuration(b []byte) (time.Duration, error) {
+	rate := g.SampleRate()
+	if len(b) == 0 || rate <= 0 {
+		return 0, nil
+	}
+	return time.Second * time.Duration(len(b)) / time.Duration(rate), nil
+}
+
+// prefixInside is a leading run of samples that land in mdat, with the tail outside.
+// A hole or a hit after a miss is not a prefix, so the offsets are not a clipped tail.
+func (c *collector) prefixInside(locs []located) bool {
+	seenIn := false
+	seenOut := false
+	for _, loc := range locs {
+		in := loc.size > 0 && inside(c.tree, loc.off, int64(loc.size), c.size)
+		if in {
+			if seenOut {
+				return false
+			}
+			seenIn = true
+			continue
+		}
+		seenOut = true
+	}
+	return seenIn
+}
+
+// rawAudioLayout places a single ulaw or alaw chunk at the start of the
+// only mdat when every listed offset misses that payload.
+func (c *collector) rawAudioLayout(fourcc string, st *mp4io.SampleTable, sizes []uint32) (int64, bool) {
+	if fourcc != "ulaw" && fourcc != "alaw" {
+		return 0, false
+	}
+	if c.tree == nil || c.tree.Movie == nil || len(c.tree.Movie.Tracks) != 1 || len(c.tree.Mdat) != 1 {
+		return 0, false
+	}
+	if st == nil || st.SampleToChunk == nil || len(st.SampleToChunk.Entries) != 1 || len(sizes) == 0 {
+		return 0, false
+	}
+	e := st.SampleToChunk.Entries[0]
+	if e.FirstChunk != 1 || e.SamplesPerChunk != uint32(len(sizes)) {
+		return 0, false
+	}
+	var sum int64
+	for _, s := range sizes {
+		sum += int64(s)
+	}
+	m := c.tree.Mdat[0]
+	payload := m.Actual - int64(m.HeaderLen)
+	if sum <= 0 || sum > payload {
+		return 0, false
+	}
+	return m.Offset + int64(m.HeaderLen), true
 }
 
 func avcCodec(d *mp4io.AVC1Desc) (av.CodecData, string, string, error) {

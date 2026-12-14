@@ -405,7 +405,7 @@ func (c *collector) takeRun(traf *mp4io.TrackFrag, info entryInfo, mdat *boxtree
 		if err != nil || n != len(buf) {
 			return out, pos, false
 		}
-		buf = normalize(buf, info.kind)
+		buf = normalize(buf, info.kind, info.fourcc)
 		s := Sample{Data: buf, Timescale: info.timescale}
 		if info.kind == "video" {
 			s.Keyframe = keyframeNAL(buf, info.fourcc)
