@@ -1,6 +1,7 @@
 package boxtree
 
 import (
+	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
@@ -296,6 +297,148 @@ func (t *Tree) noteTail(r io.ReaderAt, size int64) {
 		Offset: pos,
 		Detail: fmt.Sprintf("tail %d bytes, %x", n, buf),
 	})
+}
+
+func (t *Tree) noteUUID(r io.ReaderAt) {
+	var ids []string
+	var keep [][]byte
+	for _, n := range t.Root {
+		if n == nil || cc(n.FourCC) != "uuid" || n.UUID == nil {
+			continue
+		}
+		ids = append(ids, hex.EncodeToString(n.UUID[:]))
+		if overlapsMdat(n, t.Mdat) {
+			continue
+		}
+		raw, err := readSpan(r, n.Offset, n.Actual)
+		if err != nil {
+			continue
+		}
+		keep = append(keep, raw)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	t.UUIDs = keep
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnUUID,
+		Detail: strings.Join(ids, " "),
+	})
+}
+
+func (t *Tree) noteUnknown() {
+	var parts []string
+	for _, n := range t.Root {
+		if n == nil || knownTop(n.FourCC) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s %d", cc(n.FourCC), n.Actual))
+	}
+	if len(parts) == 0 {
+		return
+	}
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnUnknownBox,
+		Detail: "skipped " + strings.Join(parts, ", "),
+	})
+}
+
+func (t *Tree) noteDuration() {
+	m := t.Movie
+	if m == nil || m.Header == nil || m.Header.TimeScale <= 0 {
+		return
+	}
+	movieScale := int64(m.Header.TimeScale)
+	oldMs := ticksToMs(int64(m.Header.Duration), movieScale)
+	var maxMs int64
+	mismatch := false
+	for _, tr := range m.Tracks {
+		sum, step, scale, ok := trackTiming(tr)
+		if !ok || step <= 0 || scale <= 0 {
+			continue
+		}
+		sampleMs := ticksToMs(sum, scale)
+		oneMs := ticksToMs(step, scale)
+		if sampleMs > maxMs {
+			maxMs = sampleMs
+		}
+		if widerThan(oldMs, sampleMs, oneMs) {
+			mismatch = true
+		}
+		if tr.Header != nil && widerThan(ticksToMs(int64(tr.Header.Duration), movieScale), sampleMs, oneMs) {
+			mismatch = true
+		}
+		if tr.Media != nil && tr.Media.Header != nil && tr.Media.Header.TimeScale > 0 {
+			md := ticksToMs(int64(tr.Media.Header.Duration), int64(tr.Media.Header.TimeScale))
+			if widerThan(md, sampleMs, oneMs) {
+				mismatch = true
+			}
+		}
+	}
+	if !mismatch {
+		return
+	}
+	t.Warnings = append(t.Warnings, report.Warning{
+		Code:   report.WarnDurationMismatch,
+		Detail: fmt.Sprintf("old %d ms, new %d ms", oldMs, maxMs),
+	})
+}
+
+func trackTiming(tr *mp4io.Track) (sum, step, scale int64, ok bool) {
+	if tr == nil || tr.Media == nil || tr.Media.Header == nil || tr.Media.Info == nil || tr.Media.Info.Sample == nil {
+		return 0, 0, 0, false
+	}
+	stts := tr.Media.Info.Sample.TimeToSample
+	if stts == nil || len(stts.Entries) == 0 {
+		return 0, 0, 0, false
+	}
+	for _, e := range stts.Entries {
+		sum += int64(e.Count) * int64(e.Duration)
+		if int64(e.Duration) > step {
+			step = int64(e.Duration)
+		}
+	}
+	return sum, step, int64(tr.Media.Header.TimeScale), true
+}
+
+func ticksToMs(ticks, scale int64) int64 {
+	if scale <= 0 || ticks <= 0 {
+		return 0
+	}
+	return ticks * 1000 / scale
+}
+
+func widerThan(a, b, one int64) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d > one
+}
+
+func overlapsMdat(n *Node, mdats []*Node) bool {
+	a0 := n.Offset
+	a1 := n.Offset + n.Actual
+	for _, m := range mdats {
+		if m == nil {
+			continue
+		}
+		b0 := m.Offset
+		b1 := m.Offset + m.Actual
+		if a0 < b1 && b0 < a1 {
+			return true
+		}
+	}
+	return false
+}
+
+func knownTop(b [4]byte) bool {
+	switch cc(b) {
+	case "ftyp", "moov", "mdat", "moof", "free", "skip", "uuid", "sidx", "mfra", "styp", "wide":
+		return true
+	default:
+		return false
+	}
 }
 
 func fourBytes(b []byte) [4]byte {

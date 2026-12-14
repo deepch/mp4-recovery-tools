@@ -48,6 +48,10 @@ const (
 	WarnStscBad                 = "stsc_bad"
 	WarnStssBad                 = "stss_bad"
 	WarnStszBad                 = "stsz_bad"
+	WarnDurationMismatch        = "duration_mismatch"
+	WarnUUID                    = "uuid"
+	WarnUnknownBox              = "unknown_box"
+	WarnTrackRemoved            = "track_removed"
 )
 
 // CodeError is the engine error. Callers show Code, not a free-form contract.

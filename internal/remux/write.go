@@ -27,11 +27,16 @@ func Write(dst io.WriteSeeker, media salvage.Media) error {
 			payload += int64(len(s.Data))
 		}
 	}
+	var kept int64
+	for _, b := range media.UUIDs {
+		kept += int64(len(b))
+	}
 	mdatSize := int64(8) + payload
-	if mdatSize > 0xffffffff || ft.Len() > 0xffffffff {
+	if mdatSize > 0xffffffff || int64(ft.Len())+kept > 0xffffffff {
 		return report.Errorf(report.ErrTooLarge, "mdat does not fit in 32 bits")
 	}
-	base := int64(ft.Len()) + 8
+	// uuid boxes sit after ftyp. moov stays last so the written file still checks.
+	base := int64(ft.Len()) + kept + 8
 	var cursor int64
 	offsets := make([][]uint32, len(media.Tracks))
 	for i, tr := range media.Tracks {
@@ -55,6 +60,11 @@ func Write(dst io.WriteSeeker, media salvage.Media) error {
 	ft.Marshal(fb)
 	if _, err := dst.Write(fb); err != nil {
 		return err
+	}
+	for _, b := range media.UUIDs {
+		if _, err := dst.Write(b); err != nil {
+			return err
+		}
 	}
 	hdr := make([]byte, 8)
 	putU32(hdr[:4], uint32(mdatSize))

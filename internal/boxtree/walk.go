@@ -55,6 +55,7 @@ type Tree struct {
 	Frags         []Frag
 	Kind          identify.Kind
 	TailTruncated bool
+	UUIDs         [][]byte
 }
 
 // Walk reads headers from r. It does not stop at the first bad box, and it
@@ -81,6 +82,9 @@ func Walk(r io.ReaderAt, size int64, opt Options) (*Tree, error) {
 	t.noteTail(r, size)
 	t.noteFree()
 	t.noteBrand(r)
+	t.noteUUID(r)
+	t.noteUnknown()
+	t.noteDuration()
 	return t, nil
 }
 
@@ -429,7 +433,7 @@ func (t *Tree) correctSize(r io.ReaderAt, n *Node, h header, pos, end int64) err
 		return nil
 	}
 	next := pos + h.size
-	if next >= end || knownAt(r, next, end) {
+	if next >= end || headerMeets(r, next, end) {
 		return nil
 	}
 	cand := findPlausible(r, pos+int64(h.hdr), end)
@@ -485,6 +489,27 @@ func knownAt(r io.ReaderAt, off, end int64) bool {
 	}
 	_, ok = knownExplicit[h.four]
 	return ok
+}
+
+// headerMeets is a box whose declared size lands on EOF or on another header.
+// An unknown type counts when it meets that boundary. A known type counts on
+// its own: the size field is then someone else's problem.
+func headerMeets(r io.ReaderAt, off, end int64) bool {
+	h, ok := readHeader(r, off, end)
+	if !ok {
+		return false
+	}
+	if _, known := knownExplicit[h.four]; known {
+		return true
+	}
+	if h.over || h.size < int64(h.hdr) {
+		return false
+	}
+	next := off + h.size
+	if next == end {
+		return true
+	}
+	return next < end && knownAt(r, next, end)
 }
 
 func plausibleHeader(r io.ReaderAt, off, end int64, h header) bool {
