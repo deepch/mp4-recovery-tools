@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mp4recover — MP4 recovery</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <input class="state" type="radio" name="view" id="view-idle" checked>
+  <input class="state" type="radio" name="view" id="view-working">
+  <input class="state" type="radio" name="view" id="view-done">
+  <script>
+    (function () {
+      var ids = { idle: "view-idle", working: "view-working", done: "view-done" };
+      var key = (location.hash || "").replace(/^#/, "");
+      var id = ids[key];
+      if (!id) return;
+      var input = document.getElementById(id);
+      if (input) input.checked = true;
+    })();
+  </script>
+
+  <div class="page">
+    <header>
+      <div class="head-row">
+        <p class="name">mp4recover</p>
+        <p class="where">Service</p>
+      </div>
+      <h1>Recover the video and audio from a broken MP4 that can still be played.</h1>
+    </header>
+
+    <hr class="rule">
+
+    <section class="panel only-idle" aria-labelledby="idle-title">
+      <h2 class="prompt" id="idle-title">No file selected</h2>
+      <p class="explain">It broke during recording, download, or copy. Choose a file.</p>
+      <div class="actions">
+        <label class="btn btn-primary">
+          Browse
+          <input id="file" type="file" accept=".mp4,video/mp4">
+        </label>
+      </div>
+      <p class="hint" id="picked-hint" hidden>The name is shown on this page. This preview does not send or repair the file.</p>
+    </section>
+
+    <section class="panel only-working" aria-labelledby="work-title">
+      <h2 class="outcome outcome-work" id="work-title">Building a playable fragment</h2>
+      <dl class="spec">
+        <div>
+          <dt>File</dt>
+          <dd>recording-2026-04-03.mp4</dd>
+        </div>
+        <div>
+          <dt>Size</dt>
+          <dd>873&nbsp;412&nbsp;608 bytes</dd>
+        </div>
+      </dl>
+      <div class="meter" aria-hidden="true"><span></span></div>
+      <p class="note">No percentage. How much can be kept is known only at the end.</p>
+    </section>
+
+    <section class="panel only-done" aria-labelledby="done-title">
+      <p class="source">From <span>recording-2026-04-03.mp4</span></p>
+      <h2 class="outcome outcome-part" id="done-title">Part of the file was saved</h2>
+      <dl class="spec">
+        <div>
+          <dt>File</dt>
+          <dd>recording-2026-04-03.recovered.mp4</dd>
+        </div>
+        <div>
+          <dt>Duration</dt>
+          <dd>00:18:41<small>estimate</small></dd>
+        </div>
+        <div>
+          <dt>Video</dt>
+          <dd>1 track<small>H.264 · 1920×1080</small></dd>
+        </div>
+        <div>
+          <dt>Audio</dt>
+          <dd>1 track<small>AAC · 48 kHz · stereo</small></dd>
+        </div>
+        <div>
+          <dt>Dropped</dt>
+          <dd>41&nbsp;283&nbsp;177 bytes</dd>
+        </div>
+      </dl>
+      <div class="warning">
+        <p class="warning-kicker">Warning</p>
+        <p>The end was cut. The last part of the recording is not in the file.</p>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" type="button">Download</button>
+        <button class="btn btn-ghost" type="button" id="another">Another file</button>
+      </div>
+      <details class="log" open>
+        <summary>Scenario log</summary>
+        <p>The container has no intact moov. mdat was read up to the break. The result has one video track and one audio track.</p>
+      </details>
+    </section>
+  </div>
+
+  <fieldset class="switcher">
+    <legend>Preview</legend>
+    <label for="view-idle">Idle</label>
+    <label for="view-working">Working</label>
+    <label for="view-done">Partial</label>
+    <p class="switcher-note">No server and no build</p>
+  </fieldset>
+
+  <script>
+    (function () {
+      var ids = { idle: "view-idle", working: "view-working", done: "view-done" };
+
+      function keyFrom(input) {
+        var keys = Object.keys(ids);
+        for (var i = 0; i < keys.length; i++) {
+          if (ids[keys[i]] === input.id) return keys[i];
+        }
+        return "";
+      }
+
+      Array.prototype.forEach.call(document.querySelectorAll(".state"), function (input) {
+        input.addEventListener("change", function () {
+          if (!input.checked) return;
+          var key = keyFrom(input);
+          if (!key) return;
+          if (location.hash !== "#" + key) history.replaceState(null, "", "#" + key);
+        });
+      });
+
+      window.addEventListener("hashchange", function () {
+        var key = (location.hash || "").replace(/^#/, "");
+        var id = ids[key];
+        if (!id) return;
+        var input = document.getElementById(id);
+        if (input && !input.checked) input.checked = true;
+      });
+
+      var file = document.getElementById("file");
+      var hint = document.getElementById("picked-hint");
+      var title = document.getElementById("idle-title");
+      if (file && title) {
+        file.addEventListener("change", function () {
+          var chosen = file.files && file.files[0];
+          if (!chosen) return;
+          title.textContent = chosen.name;
+          if (hint) hint.hidden = false;
+        });
+      }
+
+      var another = document.getElementById("another");
+      var idle = document.getElementById("view-idle");
+      if (another && idle) {
+        another.addEventListener("click", function () {
+          idle.checked = true;
+          idle.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
