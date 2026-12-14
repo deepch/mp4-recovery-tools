@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,17 @@ func TestPage(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Fatal("ui copies differ")
 	}
+	cssA, err := os.ReadFile(filepath.Join(root, "web", "ui", "styles.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssB, err := os.ReadFile(filepath.Join(root, "internal", "httpapi", "web", "ui", "styles.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cssA, cssB) {
+		t.Fatal("ui styles differ")
+	}
 	if !bytes.Contains(a, []byte("Browse")) || bytes.Contains(a, []byte("fully restored")) {
 		t.Fatalf("page %s", a)
 	}
@@ -94,6 +106,24 @@ func TestPage(t *testing.T) {
 	res := get(srv, "/")
 	if res.Code != 200 || !bytes.Contains(res.Body.Bytes(), []byte("Browse")) {
 		t.Fatalf("served %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestServedPageStartsJob(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	res := get(srv, "/")
+	if res.Code != 200 {
+		t.Fatalf("status %d", res.Code)
+	}
+	body := res.Body.String()
+	if !browseControl(body) {
+		t.Fatal("served page has no control labeled Browse")
+	}
+	if !postsJobs(body) {
+		t.Fatal("served page has no script or form that posts to /v1/jobs")
+	}
+	if strings.Contains(body, "fully restored") {
+		t.Fatal("served page claims a full restore")
 	}
 }
 
@@ -210,6 +240,37 @@ func errCode(t *testing.T, res *httptest.ResponseRecorder) string {
 		t.Fatal(err)
 	}
 	return body.Error.Code
+}
+
+var browseControlRE = regexp.MustCompile(`(?is)<(button|label)\b[^>]*>\s*Browse\b`)
+
+func browseControl(html string) bool {
+	return browseControlRE.MatchString(html)
+}
+
+func postsJobs(html string) bool {
+	lower := strings.ToLower(html)
+	if strings.Contains(lower, "<form") && strings.Contains(lower, `action="/v1/jobs"`) && strings.Contains(lower, "post") {
+		return true
+	}
+	start := 0
+	for {
+		i := strings.Index(lower[start:], "<script")
+		if i < 0 {
+			return false
+		}
+		i += start
+		j := strings.Index(lower[i:], "</script>")
+		if j < 0 {
+			return false
+		}
+		script := html[i : i+j]
+		scriptLower := strings.ToLower(script)
+		if strings.Contains(script, "/v1/jobs") && strings.Contains(scriptLower, "post") {
+			return true
+		}
+		start = i + j + len("</script>")
+	}
 }
 
 func moduleRoot(t *testing.T) string {

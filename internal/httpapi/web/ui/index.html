@@ -1,11 +1,313 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<title>mp4recover</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mp4recover</title>
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<p>A new file is built from a damaged MP4. A cut clip is not presented as complete.</p>
-<button type="button">Browse</button>
+  <input class="state" type="radio" name="view" id="view-idle" checked>
+  <input class="state" type="radio" name="view" id="view-working">
+  <input class="state" type="radio" name="view" id="view-done">
+  <input class="state" type="radio" name="view" id="view-failed">
+
+  <div class="page">
+    <header>
+      <div class="head-row">
+        <p class="name">mp4recover</p>
+        <p class="where">Service</p>
+      </div>
+      <h1>Recover the video and audio from a broken MP4 that can still be played.</h1>
+    </header>
+
+    <hr class="rule">
+
+    <section class="panel only-idle" aria-labelledby="idle-title">
+      <h2 class="prompt" id="idle-title">No file selected</h2>
+      <p class="explain">It broke during recording, download, or copy. Choose a file.</p>
+      <div class="actions">
+        <label class="btn btn-primary">
+          Browse
+          <input id="file" type="file">
+        </label>
+      </div>
+    </section>
+
+    <section class="panel only-working" aria-labelledby="work-title">
+      <h2 class="outcome outcome-work" id="work-title">Building a playable fragment</h2>
+      <dl class="spec">
+        <div>
+          <dt>File</dt>
+          <dd id="work-file"></dd>
+        </div>
+        <div>
+          <dt>Size</dt>
+          <dd id="work-size"></dd>
+        </div>
+      </dl>
+      <div class="meter" aria-hidden="true"><span></span></div>
+      <p class="note">No percentage. How much can be kept is known only at the end.</p>
+    </section>
+
+    <section class="panel only-done" aria-labelledby="done-title">
+      <p class="source">From <span id="done-source"></span></p>
+      <h2 class="outcome outcome-saved" id="done-title">Saved</h2>
+      <dl class="spec" id="done-spec">
+        <div>
+          <dt>File</dt>
+          <dd id="done-file"></dd>
+        </div>
+        <div>
+          <dt>Duration</dt>
+          <dd id="done-duration"></dd>
+        </div>
+        <div>
+          <dt>Kept</dt>
+          <dd id="done-kept"></dd>
+        </div>
+        <div>
+          <dt>Dropped</dt>
+          <dd id="done-dropped"></dd>
+        </div>
+      </dl>
+      <p class="note" id="clear-note" hidden>No bytes were dropped, and there are no warnings.</p>
+      <div class="warning" id="warning-box" hidden>
+        <p class="warning-kicker">Warning</p>
+        <div id="warning-list"></div>
+      </div>
+      <div class="actions">
+        <a class="btn btn-primary" id="download">Download</a>
+        <button class="btn btn-ghost" type="button" id="another">Another file</button>
+      </div>
+    </section>
+
+    <section class="panel only-failed" aria-labelledby="fail-title">
+      <h2 class="outcome" id="fail-title"></h2>
+      <dl class="spec">
+        <div id="fail-code-row">
+          <dt>Code</dt>
+          <dd id="fail-code"></dd>
+        </div>
+      </dl>
+      <p class="explain" id="fail-message"></p>
+      <div class="actions">
+        <button class="btn btn-ghost" type="button" id="fail-another">Another file</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      var idle = document.getElementById("view-idle");
+      var working = document.getElementById("view-working");
+      var done = document.getElementById("view-done");
+      var failed = document.getElementById("view-failed");
+      var fileInput = document.getElementById("file");
+      var download = document.getElementById("download");
+      var active = 0;
+      var timer = 0;
+      var lock = false;
+
+      function show(input) {
+        input.checked = true;
+      }
+
+      function bytes(n) {
+        var s = String(n);
+        return s.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + " bytes";
+      }
+
+      function whole(v) {
+        var n = Number(v);
+        if (!isFinite(n) || n < 0) return 0;
+        return Math.floor(n);
+      }
+
+      function clock(ms) {
+        var total = Math.floor(whole(ms) / 1000);
+        var h = Math.floor(total / 3600);
+        total -= h * 3600;
+        var m = Math.floor(total / 60);
+        var s = total - m * 60;
+        function pad(n) { return (n < 10 ? "0" : "") + n; }
+        return pad(h) + ":" + pad(m) + ":" + pad(s);
+      }
+
+      function recoveredName(name) {
+        var base = String(name || "").split(/[/\\]/).pop();
+        var dot = base.lastIndexOf(".");
+        var stem = dot > 0 ? base.slice(0, dot) : base;
+        stem = stem.replace(/[^A-Za-z0-9._-]/g, "_");
+        if (!stem || stem === "." || stem === "..") return "recovered.mp4";
+        return stem + ".recovered.mp4";
+      }
+
+      function showFailure(code, message) {
+        var title = document.getElementById("fail-title");
+        if (code === "not_mp4") {
+          title.textContent = "This is not an MP4.";
+        } else if (code === "nothing_kept" || code === "encrypted") {
+          title.textContent = "Nothing to save.";
+        } else if (code) {
+          title.textContent = code;
+        } else {
+          title.textContent = "The repair did not finish.";
+        }
+        document.getElementById("fail-code").textContent = code || "";
+        document.getElementById("fail-code-row").hidden = !code;
+        document.getElementById("fail-message").textContent = message || "";
+        download.removeAttribute("href");
+        show(failed);
+      }
+
+      function fillReport(job) {
+        var rep = job.report || {};
+        var partial = !!(rep.truncated || rep.duration_estimated);
+        var title = document.getElementById("done-title");
+        title.textContent = partial ? "Saved in part" : "Saved";
+        title.className = partial ? "outcome outcome-part" : "outcome outcome-saved";
+        document.getElementById("done-source").textContent = job.filename || "";
+        document.getElementById("done-file").textContent = recoveredName(job.filename);
+        var duration = document.getElementById("done-duration");
+        duration.textContent = "";
+        duration.appendChild(document.createTextNode(clock(rep.duration_estimate_ms)));
+        if (rep.duration_estimated) {
+          var about = document.createElement("small");
+          about.textContent = "about";
+          duration.appendChild(about);
+        }
+        var spec = document.getElementById("done-spec");
+        var oldRows = spec.querySelectorAll(".track-row");
+        for (var r = 0; r < oldRows.length; r++) oldRows[r].remove();
+        var keptRow = document.getElementById("done-kept").parentNode;
+        var list = rep.tracks || [];
+        for (var i = 0; i < list.length; i++) {
+          var tr = list[i] || {};
+          var row = document.createElement("div");
+          row.className = "track-row";
+          var dt = document.createElement("dt");
+          dt.textContent = tr.kind || "track";
+          var dd = document.createElement("dd");
+          dd.appendChild(document.createTextNode(tr.codec || ""));
+          var small = document.createElement("small");
+          small.textContent = whole(tr.samples_kept) + " samples kept, " + whole(tr.samples_dropped) + " dropped";
+          dd.appendChild(small);
+          row.appendChild(dt);
+          row.appendChild(dd);
+          spec.insertBefore(row, keptRow);
+        }
+        var kept = whole(rep.bytes_kept);
+        var input = whole(rep.input_bytes);
+        var dropped = input > kept ? input - kept : 0;
+        document.getElementById("done-kept").textContent = bytes(kept);
+        document.getElementById("done-dropped").textContent = bytes(dropped);
+        var warnings = rep.warnings || [];
+        var warningList = document.getElementById("warning-list");
+        warningList.textContent = "";
+        for (var w = 0; w < warnings.length; w++) {
+          var p = document.createElement("p");
+          p.textContent = (warnings[w] && warnings[w].code) || "";
+          warningList.appendChild(p);
+        }
+        document.getElementById("warning-box").hidden = warnings.length === 0;
+        document.getElementById("clear-note").hidden = partial || dropped !== 0 || warnings.length !== 0;
+        download.href = "/v1/jobs/" + encodeURIComponent(job.id) + "/output";
+        show(done);
+      }
+
+      function poll(id, generation) {
+        fetch("/v1/jobs/" + encodeURIComponent(id)).then(function (res) {
+          return res.json().then(function (body) {
+            return { ok: res.ok, body: body };
+          }, function () {
+            return { ok: false, body: {} };
+          });
+        }).then(function (got) {
+          if (generation !== active) return;
+          var body = got.body || {};
+          var status = body.status;
+          if (got.ok && (status === "queued" || status === "running")) {
+            show(working);
+            timer = setTimeout(function () { poll(id, generation); }, 400);
+            return;
+          }
+          if (got.ok && status === "succeeded") {
+            fillReport(body);
+            return;
+          }
+          if (status === "failed" || (body.error && body.error.code)) {
+            var err = body.error || {};
+            showFailure(err.code, err.message);
+            return;
+          }
+          showFailure("", "The job status could not be read.");
+        }).catch(function () {
+          if (generation !== active) return;
+          showFailure("", "The job status could not be read.");
+        });
+      }
+
+      function start(file) {
+        if (!file) return;
+        if (lock) return;
+        lock = true;
+        setTimeout(function () { lock = false; }, 0);
+        active += 1;
+        var generation = active;
+        clearTimeout(timer);
+        download.removeAttribute("href");
+        document.getElementById("work-file").textContent = file.name || "upload.mp4";
+        document.getElementById("work-size").textContent = bytes(file.size || 0);
+        show(working);
+        var fd = new FormData();
+        fd.append("file", file, file.name || "upload.mp4");
+        fetch("/v1/jobs", { method: "POST", body: fd }).then(function (res) {
+          return res.json().then(function (body) {
+            return { status: res.status, body: body };
+          }, function () {
+            return { status: res.status, body: {} };
+          });
+        }).then(function (got) {
+          if (generation !== active) return;
+          var body = got.body || {};
+          if (got.status === 202 && body.id) {
+            poll(body.id, generation);
+            return;
+          }
+          var err = body.error || {};
+          showFailure(err.code, err.message);
+        }).catch(function () {
+          if (generation !== active) return;
+          showFailure("", "The file was not sent.");
+        });
+      }
+
+      function reset() {
+        active += 1;
+        clearTimeout(timer);
+        fileInput.value = "";
+        download.removeAttribute("href");
+        show(idle);
+      }
+
+      fileInput.addEventListener("change", function () {
+        var chosen = fileInput.files && fileInput.files[0];
+        if (chosen) start(chosen);
+      });
+
+      window.addEventListener("dragover", function (event) {
+        event.preventDefault();
+      });
+      window.addEventListener("drop", function (event) {
+        event.preventDefault();
+        var dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+        if (dropped && event.target !== fileInput) start(dropped);
+      });
+
+      document.getElementById("another").addEventListener("click", reset);
+      document.getElementById("fail-another").addEventListener("click", reset);
+    })();
+  </script>
 </body>
 </html>
