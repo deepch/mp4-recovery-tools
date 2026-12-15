@@ -2,6 +2,7 @@
 package remux
 
 import (
+	"encoding/binary"
 	"io"
 	"math"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/codec/h265parser"
+	"github.com/deepch/vdk/codec/opusparser"
 	"github.com/deepch/vdk/format/mp4/mp4io"
 )
 
@@ -310,6 +312,9 @@ func fillVideo(sd *mp4io.SampleDesc, tr salvage.Track) error {
 }
 
 func fillAudio(sd *mp4io.SampleDesc, tr salvage.Track) error {
+	if tr.FourCC == "Opus" {
+		return fillOpus(sd, tr)
+	}
 	if tr.FourCC == "ulaw" || tr.FourCC == "alaw" {
 		tag := mp4io.ULAW
 		if tr.FourCC == "alaw" {
@@ -350,6 +355,39 @@ func fillAudio(sd *mp4io.SampleDesc, tr salvage.Track) error {
 		Conf:             &mp4io.ElemStreamDesc{DecConfig: cd.MPEG4AudioConfigBytes()},
 	}
 	return nil
+}
+
+func fillOpus(sd *mp4io.SampleDesc, tr salvage.Track) error {
+	cd, ok := tr.Codec.(*opusparser.CodecData)
+	if !ok || cd == nil || (cd.Channels != 1 && cd.Channels != 2) {
+		return report.Errorf(report.ErrInconsistent, "opus codec")
+	}
+	sd.Unknowns = []mp4io.Atom{&mp4io.Dummy{
+		Tag_: mp4io.StringToTag("Opus"),
+		Data: opusSampleEntry(cd.Channels),
+	}}
+	return nil
+}
+
+// opusSampleEntry writes an Opus sample entry and a dOps box.
+// The channel count is the one read from dOps.
+func opusSampleEntry(channels int) []byte {
+	body := make([]byte, 28)
+	binary.BigEndian.PutUint16(body[6:], 1)
+	binary.BigEndian.PutUint16(body[16:], uint16(channels))
+	binary.BigEndian.PutUint16(body[18:], 16)
+	binary.BigEndian.PutUint32(body[24:], 48000<<16)
+	dops := make([]byte, 19)
+	binary.BigEndian.PutUint32(dops, uint32(len(dops)))
+	copy(dops[4:8], "dOps")
+	dops[9] = byte(channels)
+	binary.BigEndian.PutUint32(dops[12:], 48000)
+	raw := make([]byte, 8+len(body)+len(dops))
+	binary.BigEndian.PutUint32(raw, uint32(len(raw)))
+	copy(raw[4:8], "Opus")
+	copy(raw[8:], body)
+	copy(raw[8+len(body):], dops)
+	return raw
 }
 
 func videoSize(c av.CodecData) (int, int) {
