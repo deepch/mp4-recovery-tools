@@ -2,7 +2,7 @@ module github.com/deepch/mp4-recovery-tools
 
 go 1.26.0
 
-require github.com/deepch/vdk v0.0.35 // f8f81bedd421c6d7e82bf0dfc7f371a3d98c74e3
+require github.com/deepch/vdk v0.0.36-0.20261215072022-5edddba27b0b // 5edddba27b0bc548504c9d509c428e4a27426a39
 
 require (
 	github.com/dop251/goja v0.0.0-20261213222414-9017140e7b25
