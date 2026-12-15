@@ -198,6 +198,8 @@ func sttsBad(t *testing.T, seed []byte) {
 	if rep.Truncated {
 		t.Fatal("truncated")
 	}
+	sttsHuge(t, seed)
+	sttsShort(t, seed)
 }
 
 func freeSkipJunk(t *testing.T, seed []byte) {

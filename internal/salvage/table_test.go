@@ -74,7 +74,7 @@ func TestRepairCttsKeepsSignedPrefix(t *testing.T) {
 			OffsetS: -30,
 		}},
 	}
-	got, ok, fixed := c.repairCtts(signed, 2)
+	got, ok, fixed := c.repairCtts(signed, 2, 100000)
 	if !ok || fixed || len(got) != 2 || got[0] != -30 || got[1] != -30 {
 		t.Fatalf("signed %v ok %v fixed %v", got, ok, fixed)
 	}
@@ -83,8 +83,72 @@ func TestRepairCttsKeepsSignedPrefix(t *testing.T) {
 		Version: 0,
 		Entries: []mp4io.CompositionOffsetEntry{{Count: 1, Offset: 0xFFFFFFFF}},
 	}
-	got, ok, fixed = c.repairCtts(high, 1)
+	got, ok, fixed = c.repairCtts(high, 1, 100000)
 	if !ok || !fixed || len(got) != 1 || got[0] != -1 {
 		t.Fatalf("version 0 %v ok %v fixed %v", got, ok, fixed)
+	}
+	if len(c.out.Warnings) != 1 || c.out.Warnings[0].Detail != "version 1" {
+		t.Fatalf("warnings %+v", c.out.Warnings)
+	}
+}
+
+func TestRepairSttsKeepsLastZero(t *testing.T) {
+	c := &collector{}
+	got := c.repairStts(entryInfo{kind: "video", timescale: 10240}, []uint32{1024, 1024, 0}, 3)
+	if len(got) != 3 || got[0] != 1024 || got[2] != 0 || len(c.out.Warnings) != 0 {
+		t.Fatalf("durs %v warnings %+v", got, c.out.Warnings)
+	}
+}
+
+func TestRepairSttsReplacesHuge(t *testing.T) {
+	c := &collector{}
+	got := c.repairStts(entryInfo{kind: "video", timescale: 10240}, []uint32{1024, 1024, 0x100000}, 3)
+	if len(got) != 3 || got[0] != 1024 || got[1] != 1024 || got[2] != 1024 {
+		t.Fatalf("durs %v", got)
+	}
+	if len(c.out.Warnings) != 1 || c.out.Warnings[0].Detail != "old sum 1050624, new sum 3072" {
+		t.Fatalf("warnings %+v", c.out.Warnings)
+	}
+	kept := c.repairStts(entryInfo{kind: "video"}, []uint32{1024, 1024, 5000}, 3)
+	if kept[2] != 5000 || len(c.out.Warnings) != 1 {
+		t.Fatalf("moderate %v warnings %+v", kept, c.out.Warnings)
+	}
+}
+
+func TestRepairSttsFillsShortTail(t *testing.T) {
+	c := &collector{}
+	got := c.repairStts(entryInfo{kind: "video", timescale: 10240}, []uint32{1024, 2048}, 4)
+	if len(got) != 4 || got[0] != 1024 || got[1] != 2048 || got[2] != 2048 || got[3] != 2048 {
+		t.Fatalf("durs %v", got)
+	}
+	if len(c.out.Warnings) != 1 || c.out.Warnings[0].Detail != "old sum 3072, new sum 7168" {
+		t.Fatalf("warnings %+v", c.out.Warnings)
+	}
+}
+
+func TestRepairCttsClampsPastMedia(t *testing.T) {
+	c := &collector{}
+	st := &mp4io.CompositionOffset{
+		Version: 0,
+		Entries: []mp4io.CompositionOffsetEntry{{Count: 2, Offset: 2048}},
+	}
+	got, ok, fixed := c.repairCtts(st, 2, 10240)
+	if !ok || fixed || got[0] != 2048 || len(c.out.Warnings) != 0 {
+		t.Fatalf("kept %v ok %v fixed %v warnings %+v", got, ok, fixed, c.out.Warnings)
+	}
+	far := &mp4io.CompositionOffset{
+		Version: 0,
+		Entries: []mp4io.CompositionOffsetEntry{{Count: 1, Offset: 0x00100000}},
+	}
+	got, ok, fixed = c.repairCtts(far, 1, 10240)
+	if !ok || fixed || len(got) != 1 || got[0] != 0 {
+		t.Fatalf("clamped %v ok %v fixed %v", got, ok, fixed)
+	}
+	if len(c.out.Warnings) != 1 {
+		t.Fatalf("warnings %+v", c.out.Warnings)
+	}
+	d := c.out.Warnings[0].Detail
+	if d == "" || !bytes.Contains([]byte(d), []byte("samples follow decode order")) || bytes.Contains([]byte(d), []byte("picture order")) {
+		t.Fatalf("detail %q", d)
 	}
 }
