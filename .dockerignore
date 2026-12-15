@@ -1,0 +1,11 @@
+.git
+.github
+build
+dist
+doc
+docs
+testdata
+web/preview
+*.md
+.env
+.env.*
