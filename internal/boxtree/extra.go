@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/deepch/mp4-recovery-tools/internal/report"
+	"github.com/deepch/vdk/format/mp4"
 	"github.com/deepch/vdk/format/mp4/mp4io"
 )
 
@@ -30,15 +31,18 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 	}
 	var good []moovCand
 	for _, n := range nodes {
-		if !complete(n) {
+		if n.Actual < 8 || n.Actual > maxTypedBox {
+			continue
+		}
+		if !complete(n) && !n.Truncated {
 			continue
 		}
 		b, err := readSpan(r, n.Offset, n.Actual)
 		if err != nil {
 			continue
 		}
-		m := &mp4io.Movie{}
-		if _, err := m.Unmarshal(b, int(n.Offset)); err != nil {
+		m := readMovie(b, int(n.Offset))
+		if m == nil {
 			continue
 		}
 		usable, promised, mono := scoreMoov(m, t.Mdat)
@@ -57,6 +61,12 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 	}
 	t.Moov = good[best].n
 	t.Movie = good[best].m
+	if good[best].n.Truncated {
+		t.Warnings = append(t.Warnings, report.Warning{
+			Code:   report.WarnMoovTruncated,
+			Offset: good[best].n.Offset,
+		})
+	}
 	if len(good) < 2 {
 		return
 	}
@@ -145,6 +155,49 @@ func locateSamples(chunks []uint32, entries []mp4io.SampleToChunkEntry, sizes []
 	if len(entries) == 0 || len(chunks) == 0 {
 		return nil
 	}
+	for _, e := range entries {
+		if e.FirstChunk < 1 {
+			return nil
+		}
+	}
+	if libraryChunkTable(entries) {
+		offsets := make([]int64, len(chunks))
+		for i, c := range chunks {
+			offsets[i] = int64(c)
+		}
+		got, err := mp4.SamplesFromTable(
+			&mp4io.SampleToChunk{Entries: entries},
+			&mp4io.SampleSize{Entries: sizes},
+			offsets,
+		)
+		if err == nil {
+			out := make([]sampleLoc, len(got))
+			for i, s := range got {
+				out[i] = sampleLoc{off: s.Offset, size: s.Size}
+			}
+			return out
+		}
+	}
+	return locateSamplesWalk(chunks, entries, sizes)
+}
+
+// libraryChunkTable is true when SamplesFromTable walks the same chunks as
+// the local fallback: the first chunk is 1 and later rows move forward.
+func libraryChunkTable(entries []mp4io.SampleToChunkEntry) bool {
+	if len(entries) == 0 || entries[0].FirstChunk != 1 {
+		return false
+	}
+	prev := entries[0].FirstChunk
+	for _, e := range entries[1:] {
+		if e.FirstChunk <= prev {
+			return false
+		}
+		prev = e.FirstChunk
+	}
+	return true
+}
+
+func locateSamplesWalk(chunks []uint32, entries []mp4io.SampleToChunkEntry, sizes []uint32) []sampleLoc {
 	spc := make([]uint32, len(chunks))
 	for i, e := range entries {
 		if e.FirstChunk < 1 {
@@ -236,20 +289,28 @@ func (t *Tree) noteBrand(r io.ReaderAt) {
 		t.noteFragmentBrand()
 		return
 	}
-	brands := []string{string(payload[:4])}
-	if len(payload) > 8 {
-		compat := payload[8:]
-		for len(compat) >= 4 {
-			if printable(fourBytes(compat[:4])) && !allZero(compat[:4]) {
-				brands = append(brands, string(compat[:4]))
-			}
-			compat = compat[4:]
-		}
-	}
 	t.Warnings = append(t.Warnings, report.Warning{
 		Code:   report.WarnBrandTruncated,
-		Detail: "brands " + strings.Join(brands, " "),
+		Detail: "brands " + strings.Join(listedBrands(b, f.HeaderLen, int(f.Offset), payload), " "),
 	})
+}
+
+func listedBrands(b []byte, headerLen, offset int, payload []byte) []string {
+	if _, brands, ok := brandsFrom(b, headerLen, offset); ok && len(brands) > 0 {
+		return brands
+	}
+	brands := []string{string(payload[:4])}
+	if len(payload) <= 8 {
+		return brands
+	}
+	compat := payload[8:]
+	for len(compat) >= 4 {
+		if printable(fourBytes(compat[:4])) && !allZero(compat[:4]) {
+			brands = append(brands, string(compat[:4]))
+		}
+		compat = compat[4:]
+	}
+	return brands
 }
 
 func (t *Tree) noteFree() {
@@ -483,18 +544,9 @@ func (t *Tree) captureBrands(r io.ReaderAt) {
 	if err != nil || len(b) < f.HeaderLen+8 {
 		return
 	}
-	payload := b[f.HeaderLen:]
-	if len(payload) < 4 || allZero(payload[:4]) || !printable(fourBytes(payload[:4])) {
+	major, brands, ok := brandsFrom(b, f.HeaderLen, int(f.Offset))
+	if !ok {
 		return
-	}
-	major := string(payload[:4])
-	brands := []string{major}
-	rest := payload[8:]
-	for len(rest) >= 4 {
-		if printable(fourBytes(rest[:4])) && !allZero(rest[:4]) {
-			brands = append(brands, string(rest[:4]))
-		}
-		rest = rest[4:]
 	}
 	t.Major = major
 	t.Brands = brands
