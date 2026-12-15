@@ -1,3 +1,5 @@
+**English** · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Русский](README.ru.md) · [Português (Brasil)](README.pt-BR.md) · [日本語](README.ja.md) · [Deutsch](README.de.md)
+
 # mp4-recovery-tools
 
 This tool repairs a broken MP4, keeps as much playable video and audio as it can, and the report says what was dropped.
