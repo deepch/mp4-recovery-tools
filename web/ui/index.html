@@ -8,9 +8,13 @@
 </head>
 <body>
   <input class="state" type="radio" name="view" id="view-idle" checked>
+  <input class="state" type="radio" name="view" id="view-chosen">
   <input class="state" type="radio" name="view" id="view-working">
   <input class="state" type="radio" name="view" id="view-done">
   <input class="state" type="radio" name="view" id="view-failed">
+  <input class="state" type="radio" name="sheet" id="sheet-file" checked>
+  <input class="state" type="radio" name="sheet" id="sheet-problems">
+  <input class="state" type="radio" name="sheet" id="sheet-structure">
 
   <div class="page">
     <header>
@@ -19,6 +23,7 @@
         <p class="chosen" id="chosen"></p>
       </div>
       <h1 class="word" id="word">Choose a file.</h1>
+      <p class="note when-chosen" id="head-size"></p>
     </header>
 
     <section class="bench only-idle" aria-labelledby="idle-title">
@@ -42,36 +47,76 @@
       <p class="note">No percentage. How much can be kept is known only at the end.</p>
     </section>
 
-    <section class="bench only-done" aria-labelledby="done-title">
-      <div class="status">
+    <section class="bench only-chosen only-done" aria-labelledby="word">
+      <div class="status when-done">
         <i class="dot dot-saved" id="done-dot"></i>
         <b class="mark mark-saved" id="done-title">Saved</b>
         <span class="file" id="done-file"></span>
       </div>
-      <div class="map" id="file-bar" role="img" aria-label="Top-level boxes in file order"></div>
-      <div class="legend" id="bar-legend"></div>
-      <div class="nums">
-        <div class="num"><small>Input</small><strong id="done-input"></strong></div>
-        <div class="num"><small>Kept</small><strong id="done-kept"></strong></div>
-        <div class="num"><small>Duration</small><strong id="done-duration"></strong></div>
-        <div class="num"><small>Dropped</small><strong id="done-dropped"></strong></div>
+      <div class="actions when-chosen">
+        <label class="btn btn-quiet" id="browse-again">
+          Browse
+          <input id="file-again" type="file">
+        </label>
+        <button class="btn btn-primary" type="button" id="repair">Repair</button>
       </div>
-      <div class="tracks" id="track-list"></div>
-      <p class="note" id="tracks-empty" hidden>No samples in this report.</p>
-      <p class="note" id="clear-note" hidden>No bytes were dropped, and there are no warnings.</p>
-      <div class="box-head" id="box-head">
-        <span>Type</span>
-        <span>Offset</span>
-        <span>Size</span>
-      </div>
-      <div id="box-scroll" class="box-scroll">
-        <div id="box-host"></div>
-      </div>
-      <p class="note" id="box-empty" hidden>No boxes in this file.</p>
-      <p class="warn" id="warning-line" hidden></p>
-      <div class="actions">
+      <div class="actions when-done">
         <a class="btn btn-primary" id="download">Download</a>
         <button class="btn btn-quiet" type="button" id="another">Another file</button>
+      </div>
+      <div class="tabbar">
+        <label for="sheet-file">File</label>
+        <label for="sheet-problems">Problems</label>
+        <label for="sheet-structure">Structure</label>
+      </div>
+
+      <div class="sheet sheet-file">
+        <p class="picked when-chosen" id="picked-name"></p>
+        <p class="note when-chosen" id="picked-size"></p>
+        <div class="when-done">
+          <div class="nums">
+            <div class="num"><small>Input bytes</small><strong id="done-input"></strong></div>
+            <div class="num"><small>Bytes kept</small><strong id="done-kept"></strong></div>
+            <div class="num"><small>Duration</small><strong id="done-duration"></strong></div>
+          </div>
+          <div class="tracks" id="track-list"></div>
+          <p class="note" id="tracks-empty" hidden>No samples in this report.</p>
+          <p class="note" id="clear-note" hidden>No bytes were dropped, and there are no warnings.</p>
+        </div>
+      </div>
+
+      <div class="sheet sheet-problems">
+        <p class="note when-chosen">This fills in after repair.</p>
+        <div class="when-done" id="problem-body">
+          <div class="warn-head">
+            <span>Code</span>
+            <span>Offset</span>
+            <span>Detail</span>
+          </div>
+          <div id="warning-list"></div>
+          <div class="drop-head">
+            <span>Track</span>
+            <span>Dropped</span>
+          </div>
+          <div id="drop-list"></div>
+        </div>
+      </div>
+
+      <div class="sheet sheet-structure">
+        <p class="note when-chosen">This fills in after repair.</p>
+        <div class="when-done" id="structure-body">
+          <div class="map" id="file-bar" role="img" aria-label="Top-level boxes in file order"></div>
+          <div class="legend" id="bar-legend"></div>
+          <div class="box-head" id="box-head">
+            <span>Type</span>
+            <span>Offset</span>
+            <span>Size</span>
+          </div>
+          <div id="box-scroll" class="box-scroll">
+            <div id="box-host"></div>
+          </div>
+          <p class="note" id="box-empty" hidden>No boxes in this file.</p>
+        </div>
       </div>
     </section>
 
@@ -89,13 +134,84 @@
   </div>
 
   <script src="map.js"></script>
+  <script id="sheet-rules">
+    function countOf(v) {
+      var n = Number(v);
+      if (!isFinite(n) || n < 0) return 0;
+      return Math.floor(n);
+    }
+
+    function samplesDropped(report) {
+      var tracks = (report && report.tracks) || [];
+      var dropped = 0;
+      for (var i = 0; i < tracks.length; i++) {
+        dropped += countOf(tracks[i] && tracks[i].samples_dropped);
+      }
+      return dropped;
+    }
+
+    function hasWarning(report) {
+      var warnings = (report && report.warnings) || [];
+      return warnings.length > 0;
+    }
+
+    function reportTruncated(report) {
+      return !!(report && report.truncated);
+    }
+
+    function resultPartial(report) {
+      return samplesDropped(report) > 0 || hasWarning(report) || reportTruncated(report);
+    }
+
+    function resultSheet(report) {
+      if (resultPartial(report)) return "problems";
+      return "file";
+    }
+
+    function resultMark(report) {
+      if (resultPartial(report)) return "Saved in part";
+      return "Saved";
+    }
+
+    function showClearNote(report) {
+      return !resultPartial(report);
+    }
+
+    function openSheet(name) {
+      var ids = ["file", "problems", "structure"];
+      for (var i = 0; i < ids.length; i++) {
+        var el = document.getElementById("sheet-" + ids[i]);
+        if (el) el.checked = ids[i] === name;
+      }
+    }
+
+    function applyResultSheet(report) {
+      var name = resultSheet(report);
+      openSheet(name);
+      return name;
+    }
+
+    function hostVisible(el) {
+      if (!el || el.hidden) return false;
+      if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+      return true;
+    }
+
+    function paintRowsIfVisible(boxScroll, boxHost, boxes) {
+      if (!hostVisible(boxScroll) || !window.BoxMap) return 0;
+      var height = boxScroll.clientHeight || 240;
+      return BoxMap.render(boxHost, boxes, boxScroll.scrollTop || 0, height);
+    }
+  </script>
   <script>
     (function () {
       var idle = document.getElementById("view-idle");
+      var viewChosen = document.getElementById("view-chosen");
       var working = document.getElementById("view-working");
       var done = document.getElementById("view-done");
       var failed = document.getElementById("view-failed");
       var fileInput = document.getElementById("file");
+      var fileAgain = document.getElementById("file-again");
       var download = document.getElementById("download");
       var boxScroll = document.getElementById("box-scroll");
       var boxHost = document.getElementById("box-host");
@@ -109,6 +225,8 @@
       var boxList = [];
       var fileBytes = 0;
       var boxPaint = 0;
+      var pendingFile = null;
+      var pendingPath = "";
 
       function show(input) {
         input.checked = true;
@@ -123,14 +241,8 @@
         return s.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + " bytes";
       }
 
-      function whole(v) {
-        var n = Number(v);
-        if (!isFinite(n) || n < 0) return 0;
-        return Math.floor(n);
-      }
-
       function clock(ms) {
-        var total = Math.floor(whole(ms) / 1000);
+        var total = Math.floor(countOf(ms) / 1000);
         var h = Math.floor(total / 3600);
         total -= h * 3600;
         var m = Math.floor(total / 60);
@@ -198,10 +310,10 @@
           var box = list[i];
           if (!box || box.depth) continue;
           tops.push(box);
-          var end = whole(box.offset) + whole(box.size);
+          var end = countOf(box.offset) + countOf(box.size);
           if (end > total) total = end;
         }
-        tops.sort(function (a, b) { return whole(a.offset) - whole(b.offset); });
+        tops.sort(function (a, b) { return countOf(a.offset) - countOf(b.offset); });
         if (!tops.length || total <= 0) {
           host.hidden = true;
           legend.hidden = true;
@@ -215,8 +327,8 @@
         for (var n = 0; n < tops.length; n++) {
           var item = tops[n];
           var seg = document.createElement("i");
-          var left = (whole(item.offset) / total) * 100;
-          var width = (whole(item.size) / total) * 100;
+          var left = (countOf(item.offset) / total) * 100;
+          var width = (countOf(item.size) / total) * 100;
           if (item.size > 0 && width < 0.4) width = 0.4;
           if (left < 0) left = 0;
           if (left > 100) continue;
@@ -241,29 +353,33 @@
 
       function paintResult() {
         drawBar(fileBar, barLegend, boxList, fileBytes);
-        if (window.BoxMap && !boxScroll.hidden) {
-          BoxMap.render(boxHost, boxList, boxScroll.scrollTop, boxScroll.clientHeight || 240);
-        }
+        paintRowsIfVisible(boxScroll, boxHost, boxList);
+      }
+
+      function field(row, label, value) {
+        var k = document.createElement("span");
+        k.className = "field-label";
+        k.textContent = label;
+        var v = document.createElement("span");
+        v.className = "field-value";
+        v.textContent = value;
+        row.appendChild(k);
+        row.appendChild(v);
       }
 
       function fillReport(job) {
         var rep = job.report || {};
-        var partial = !!(rep.truncated || rep.duration_estimated);
-        var samplesDropped = 0;
+        var partial = resultPartial(rep);
         var list = rep.tracks || [];
-        for (var i = 0; i < list.length; i++) {
-          samplesDropped += whole(list[i] && list[i].samples_dropped);
-        }
-        var input = whole(rep.input_bytes);
-        var kept = whole(rep.bytes_kept);
+        var input = countOf(rep.input_bytes);
+        var kept = countOf(rep.bytes_kept);
         var title = document.getElementById("done-title");
         var dot = document.getElementById("done-dot");
+        title.textContent = resultMark(rep);
         if (partial) {
-          title.textContent = "Saved in part";
           title.className = "mark mark-part";
           dot.className = "dot dot-part";
         } else {
-          title.textContent = "Saved";
           title.className = "mark mark-saved";
           dot.className = "dot dot-saved";
         }
@@ -280,50 +396,56 @@
           about.textContent = "about";
           duration.appendChild(about);
         }
-        document.getElementById("done-dropped").textContent = samplesDropped + " samples";
         var trackList = document.getElementById("track-list");
         trackList.textContent = "";
         for (var t = 0; t < list.length; t++) {
           var tr = list[t] || {};
-          var keptN = whole(tr.samples_kept);
-          var droppedN = whole(tr.samples_dropped);
           var row = document.createElement("div");
-          row.className = "track";
-          var kind = document.createElement("span");
-          kind.className = "kind";
-          kind.textContent = (tr.kind || "track") + (tr.codec ? " " + tr.codec : "");
-          var bars = document.createElement("div");
-          bars.className = "bars";
-          var sum = keptN + droppedN;
-          var keptEl = document.createElement("i");
-          keptEl.className = "kept";
-          var dropEl = document.createElement("i");
-          dropEl.className = "drop";
-          if (sum > 0) {
-            keptEl.style.width = (keptN / sum * 100) + "%";
-            dropEl.style.width = (droppedN / sum * 100) + "%";
-          }
-          bars.appendChild(keptEl);
-          bars.appendChild(dropEl);
-          var count = document.createElement("span");
-          count.className = "count";
-          count.textContent = keptN + " / " + droppedN;
-          row.appendChild(kind);
-          row.appendChild(bars);
-          row.appendChild(count);
+          row.className = "track-fields";
+          field(row, "Kind", tr.kind || "track");
+          field(row, "Codec", tr.codec || "");
+          field(row, "Samples kept", String(countOf(tr.samples_kept)));
+          field(row, "Timescale", String(countOf(tr.timescale)));
+          field(row, "Duration", clock(tr.duration_ms));
           trackList.appendChild(row);
         }
         document.getElementById("tracks-empty").hidden = list.length !== 0;
         var warnings = rep.warnings || [];
-        var codes = [];
+        var warningList = document.getElementById("warning-list");
+        warningList.textContent = "";
         for (var w = 0; w < warnings.length; w++) {
-          var code = warnings[w] && warnings[w].code;
-          if (code) codes.push(code);
+          var item = warnings[w] || {};
+          var warnRow = document.createElement("div");
+          warnRow.className = "warn-row";
+          var code = document.createElement("span");
+          code.textContent = item.code || "";
+          var offset = document.createElement("span");
+          offset.textContent = String(countOf(item.offset));
+          var detail = document.createElement("span");
+          detail.textContent = item.detail || "";
+          warnRow.appendChild(code);
+          warnRow.appendChild(offset);
+          warnRow.appendChild(detail);
+          warningList.appendChild(warnRow);
         }
-        var warningLine = document.getElementById("warning-line");
-        warningLine.textContent = codes.join(" · ");
-        warningLine.hidden = codes.length === 0;
-        document.getElementById("clear-note").hidden = partial || samplesDropped > 0 || codes.length !== 0;
+        document.getElementById("problem-body").querySelector(".warn-head").hidden = warnings.length === 0;
+        var dropList = document.getElementById("drop-list");
+        dropList.textContent = "";
+        for (var d = 0; d < list.length; d++) {
+          var track = list[d] || {};
+          var dropRow = document.createElement("div");
+          dropRow.className = "drop-row";
+          var name = document.createElement("span");
+          name.textContent = (track.kind || "track") + (track.codec ? " " + track.codec : "");
+          var count = document.createElement("span");
+          count.className = "dropped-count";
+          count.textContent = String(countOf(track.samples_dropped));
+          dropRow.appendChild(name);
+          dropRow.appendChild(count);
+          dropList.appendChild(dropRow);
+        }
+        document.getElementById("problem-body").querySelector(".drop-head").hidden = list.length === 0;
+        document.getElementById("clear-note").hidden = !showClearNote(rep);
         fileBytes = input;
         boxList = job.boxes || [];
         var emptyBoxes = boxList.length === 0;
@@ -336,6 +458,7 @@
         } else {
           download.href = "/v1/jobs/" + encodeURIComponent(job.id) + "/output";
         }
+        applyResultSheet(rep);
         word("The playable part of the file.");
         show(done);
         requestAnimationFrame(function () {
@@ -444,6 +567,53 @@
         });
       }
 
+      function setSize(id, sizeText) {
+        var el = document.getElementById(id);
+        el.textContent = sizeText || "";
+        el.hidden = !sizeText;
+      }
+
+      function showPicked(name, sizeText) {
+        document.getElementById("chosen").textContent = name;
+        document.getElementById("picked-name").textContent = name;
+        setSize("head-size", sizeText);
+        setSize("picked-size", sizeText);
+        document.getElementById("done-input").textContent = "";
+        document.getElementById("done-kept").textContent = "";
+        document.getElementById("done-duration").textContent = "";
+        document.getElementById("track-list").textContent = "";
+        document.getElementById("warning-list").textContent = "";
+        document.getElementById("drop-list").textContent = "";
+        document.getElementById("clear-note").hidden = true;
+        document.getElementById("tracks-empty").hidden = true;
+        boxList = [];
+        openSheet("file");
+        word(name);
+        show(viewChosen);
+      }
+
+      function chooseFile(file) {
+        if (!file) return;
+        pendingFile = file;
+        pendingPath = "";
+        showPicked(file.name || "upload.mp4", bytes(file.size || 0));
+      }
+
+      function choosePath(path) {
+        if (!path) return;
+        pendingFile = null;
+        pendingPath = path;
+        showPicked(baseName(path), "");
+      }
+
+      function repairChosen() {
+        if (desktop) {
+          if (pendingPath) startPath(pendingPath);
+          return;
+        }
+        if (pendingFile) start(pendingFile);
+      }
+
       function openDesktop(event) {
         if (!desktop) return;
         event.preventDefault();
@@ -453,7 +623,7 @@
           return;
         }
         app.OpenFile().then(function (path) {
-          if (path) startPath(path);
+          if (path) choosePath(path);
         }).catch(function () {
           showFailure("", "The file dialog is not available.");
         });
@@ -493,29 +663,43 @@
         active += 1;
         clearTimeout(timer);
         currentID = "";
+        pendingFile = null;
+        pendingPath = "";
         fileInput.value = "";
+        fileAgain.value = "";
         download.removeAttribute("href");
         boxList = [];
         document.getElementById("chosen").textContent = "";
+        openSheet("file");
         word("Choose a file.");
         show(idle);
       }
 
-      fileInput.addEventListener("change", function () {
-        if (desktop) return;
-        var chosen = fileInput.files && fileInput.files[0];
-        if (chosen) start(chosen);
-      });
+      function armFile(input) {
+        input.addEventListener("change", function () {
+          if (desktop) return;
+          var picked = input.files && input.files[0];
+          if (picked) chooseFile(picked);
+        });
+      }
 
+      armFile(fileInput);
+      armFile(fileAgain);
       document.getElementById("browse").addEventListener("click", openDesktop);
+      document.getElementById("browse-again").addEventListener("click", openDesktop);
+      document.getElementById("repair").addEventListener("click", repairChosen);
       download.addEventListener("click", saveDesktop);
+      document.getElementById("sheet-structure").addEventListener("change", function () {
+        if (!done.checked) return;
+        requestAnimationFrame(function () {
+          paintRowsIfVisible(boxScroll, boxHost, boxList);
+        });
+      });
       boxScroll.addEventListener("scroll", function () {
         if (boxPaint) return;
         boxPaint = requestAnimationFrame(function () {
           boxPaint = 0;
-          if (window.BoxMap) {
-            BoxMap.render(boxHost, boxList, boxScroll.scrollTop, boxScroll.clientHeight || 240);
-          }
+          paintRowsIfVisible(boxScroll, boxHost, boxList);
         });
       });
       window.addEventListener("resize", function () {
@@ -528,16 +712,21 @@
       });
 
       fileInput.disabled = true;
+      fileAgain.disabled = true;
       fetch("/v1/meta").then(function (res) {
         return res.json();
       }).then(function (body) {
         desktop = !!(body && body.shell === "desktop");
         fileInput.hidden = desktop;
         fileInput.disabled = desktop;
+        fileAgain.hidden = desktop;
+        fileAgain.disabled = desktop;
       }).catch(function () {
         desktop = false;
         fileInput.hidden = false;
         fileInput.disabled = false;
+        fileAgain.hidden = false;
+        fileAgain.disabled = false;
       });
 
       window.addEventListener("dragover", function (event) {
@@ -546,7 +735,7 @@
       window.addEventListener("drop", function (event) {
         event.preventDefault();
         var dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
-        if (dropped && !desktop && event.target !== fileInput) start(dropped);
+        if (dropped && !desktop && event.target !== fileInput && event.target !== fileAgain) chooseFile(dropped);
       });
 
       document.getElementById("another").addEventListener("click", reset);

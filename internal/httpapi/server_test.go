@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 func TestHealthz(t *testing.T) {
@@ -259,31 +261,230 @@ func TestRepairBench(t *testing.T) {
 		t.Fatal("done section missing")
 	}
 	section := body[sectionAt:]
-	bar := strings.Index(section, `id="file-bar"`)
-	input := strings.Index(section, `id="done-input"`)
-	kept := strings.Index(section, `id="done-kept"`)
-	duration := strings.Index(section, `id="done-duration"`)
-	dropped := strings.Index(section, `id="done-dropped"`)
-	if bar < 0 || input < 0 || kept < 0 || duration < 0 || dropped < 0 || bar > input || input > kept || kept > duration || duration > dropped {
-		t.Fatalf("result order bar=%d input=%d kept=%d duration=%d dropped=%d", bar, input, kept, duration, dropped)
+	repairAt := strings.Index(section, `id="repair"`)
+	tabAt := strings.Index(section, `class="tabbar"`)
+	fileAt := strings.Index(section, `class="sheet sheet-file"`)
+	problemsAt := strings.Index(section, `class="sheet sheet-problems"`)
+	structureAt := strings.Index(section, `class="sheet sheet-structure"`)
+	if repairAt < 0 || tabAt < 0 || repairAt > tabAt {
+		t.Fatal("repair is not outside the tabs")
 	}
-	if strings.Contains(section[:bar], "<canvas") {
-		t.Fatal("a chart canvas comes before the container bar")
+	if fileAt < 0 || problemsAt < 0 || structureAt < 0 || fileAt > problemsAt || problemsAt > structureAt {
+		t.Fatal("tabs are not file, problems, structure")
+	}
+	fileSheet := section[fileAt:problemsAt]
+	problemSheet := section[problemsAt:structureAt]
+	structureSheet := section[structureAt:]
+	for _, id := range []string{`id="done-input"`, `id="done-kept"`, `id="done-duration"`, "Input bytes", "Bytes kept", "Duration"} {
+		if !strings.Contains(fileSheet, id) {
+			t.Fatalf("file tab missing %s", id)
+		}
+	}
+	if !strings.Contains(body, "Samples kept") || !strings.Contains(body, "Timescale") {
+		t.Fatal("file tab does not show samples kept and timescale")
+	}
+	if strings.Contains(fileSheet, "samples_dropped") || strings.Contains(fileSheet, `id="file-bar"`) {
+		t.Fatal("file tab shows dropped samples or the container bar")
+	}
+	for _, piece := range []string{`id="warning-list"`, `id="drop-list"`, "Code", "Offset", "Detail", "Dropped", "This fills in after repair."} {
+		if !strings.Contains(problemSheet, piece) {
+			t.Fatalf("problems tab missing %s", piece)
+		}
+	}
+	bar := strings.Index(structureSheet, `id="file-bar"`)
+	if bar < 0 || strings.Contains(structureSheet[:bar], "<canvas") {
+		t.Fatal("structure tab is missing the container bar")
+	}
+	for _, id := range []string{`id="bar-legend"`, `id="box-scroll"`, `id="box-host"`, "This fills in after repair."} {
+		if !strings.Contains(structureSheet, id) {
+			t.Fatalf("structure tab missing %s", id)
+		}
 	}
 	for _, piece := range []string{`id="download"`, "Download", `id="another"`, "Another file", "btn-primary", "btn-quiet"} {
 		if !strings.Contains(section, piece) {
 			t.Fatalf("done actions missing %s", piece)
 		}
 	}
+	downloadTag := openTagWithID(section, "download")
+	if !strings.Contains(downloadTag, "btn-primary") {
+		t.Fatal("download is not the primary action")
+	}
+	anotherTag := openTagWithID(section, "another")
+	if !strings.Contains(anotherTag, "btn-quiet") || strings.Contains(anotherTag, "btn-primary") {
+		t.Fatal("another file is not quiet")
+	}
+	repairTag := openTagWithID(section, "repair")
+	chosenActions := strings.Index(section, `class="actions when-chosen"`)
+	doneActions := strings.Index(section, `class="actions when-done"`)
+	if !strings.Contains(repairTag, "btn-primary") || chosenActions < 0 || doneActions < chosenActions || repairAt < chosenActions || repairAt > doneActions {
+		t.Fatal("repair stays primary after a result")
+	}
+	if !strings.Contains(css, ".actions.when-chosen") || !strings.Contains(css, "body:has(#view-done:checked) .when-done") {
+		t.Fatal("result actions stay visible before a result")
+	}
+	if !strings.Contains(body, "The playable part of the file.") {
+		t.Fatal("headline missing")
+	}
+	if !strings.Contains(body, "No bytes were dropped, and there are no warnings.") {
+		t.Fatal("clean result note missing")
+	}
+	if !strings.Contains(body, "No percentage") {
+		t.Fatal("working state shows a percentage")
+	}
 	if !strings.Contains(body, "#d7d2c8") || !strings.Contains(body, "#7d8cff") || !strings.Contains(body, "#3d4658") {
 		t.Fatal("container bar colors are missing")
 	}
-	if !strings.Contains(body, `+ " / " +`) {
-		t.Fatal("track count is not kept / dropped")
+	if !strings.Contains(body, "samples_dropped") {
+		t.Fatal("problems tab does not read dropped samples")
 	}
+	if !strings.Contains(body, "if (picked) chooseFile(picked);") {
+		t.Fatal("choosing a file does not wait for repair")
+	}
+	if strings.Contains(body, "if (picked) start(") || strings.Contains(body, "if (chosen) start(") {
+		t.Fatal("choosing a file starts the repair")
+	}
+	for _, banned := range []string{"fully restored", "frame width", "frame height", "sample rate", "lossless"} {
+		if strings.Contains(strings.ToLower(body), banned) {
+			t.Fatalf("page contains %q", banned)
+		}
+	}
+}
+
+func TestProblemsTabOpensWhenSamplesDropped(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	page := get(srv, "/")
+	if page.Code != 200 {
+		t.Fatalf("page %d", page.Code)
+	}
+	body := page.Body.String()
 	if strings.Contains(body, "fully restored") {
 		t.Fatal("served page claims a full restore")
 	}
+	if !strings.Contains(body, "applyResultSheet(") {
+		t.Fatal("result does not choose a tab")
+	}
+	root := moduleRoot(t)
+	mapSrc, err := os.ReadFile(filepath.Join(root, "web", "ui", "map.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := scriptByID(t, body, "sheet-rules")
+	vm := goja.New()
+	prog := fakeBoxDOM + string(mapSrc) + `
+var radios = {};
+function Radio(id) {
+  this.id = id;
+  this.checked = false;
+  this.hidden = false;
+}
+document.getElementById = function(id) {
+  if (!radios[id]) radios[id] = new Radio(id);
+  return radios[id];
+};
+var window = { BoxMap: BoxMap };
+` + rules + `
+function run(report) {
+  applyResultSheet(report);
+  return {
+    file: document.getElementById("sheet-file").checked,
+    problems: document.getElementById("sheet-problems").checked,
+    structure: document.getElementById("sheet-structure").checked,
+    mark: resultMark(report),
+    note: showClearNote(report)
+  };
+}
+var hiddenHost = new Element();
+hiddenHost.hidden = false;
+hiddenHost.clientHeight = 240;
+hiddenHost.scrollTop = 0;
+hiddenHost.getClientRects = function() { return []; };
+var shownHost = new Element();
+shownHost.hidden = false;
+shownHost.clientHeight = 240;
+shownHost.scrollTop = 0;
+shownHost.getClientRects = function() { return [1]; };
+var boxes = [];
+for (var i = 0; i < 30; i++) boxes.push({ type: "free", offset: i, size: 8, depth: 0 });
+var probe = {
+  dropped: run({ tracks: [{ samples_dropped: 4, samples_kept: 1 }], warnings: [], truncated: false }),
+  warned: run({ tracks: [{ samples_dropped: 0 }], warnings: [{ code: "resync", offset: 8, detail: "cut" }], truncated: false }),
+  truncated: run({ tracks: [], warnings: [], truncated: true }),
+  clean: run({ tracks: [{ samples_dropped: 0, samples_kept: 5 }], warnings: [], truncated: false, duration_estimated: true }),
+  hiddenRows: paintRowsIfVisible(hiddenHost, new Element(), boxes),
+  shownRows: paintRowsIfVisible(shownHost, new Element(), boxes)
+};
+var probeJSON = JSON.stringify(probe);
+`
+	if _, err := vm.RunString(prog); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Dropped struct {
+			File, Problems, Structure bool
+			Mark                      string
+			Note                      bool
+		}
+		Warned struct {
+			File, Problems, Structure bool
+			Mark                      string
+		}
+		Truncated struct {
+			Problems bool
+			Mark     string
+		}
+		Clean struct {
+			File, Problems bool
+			Mark           string
+			Note           bool
+		}
+		HiddenRows int
+		ShownRows  int
+	}
+	if err := json.Unmarshal([]byte(vm.Get("probeJSON").String()), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Dropped.Problems || got.Dropped.File || got.Dropped.Structure || got.Dropped.Mark != "Saved in part" || got.Dropped.Note {
+		t.Fatalf("dropped samples %#v", got.Dropped)
+	}
+	if !got.Warned.Problems || got.Warned.File || got.Warned.Mark != "Saved in part" {
+		t.Fatalf("warning %#v", got.Warned)
+	}
+	if !got.Truncated.Problems || got.Truncated.Mark != "Saved in part" {
+		t.Fatalf("truncated %#v", got.Truncated)
+	}
+	if !got.Clean.File || got.Clean.Problems || got.Clean.Mark != "Saved" || !got.Clean.Note {
+		t.Fatalf("clean %#v", got.Clean)
+	}
+	if got.HiddenRows != 0 {
+		t.Fatalf("drew %d box rows while the list was hidden", got.HiddenRows)
+	}
+	if got.ShownRows < 1 {
+		t.Fatal("visible box list drew no rows")
+	}
+}
+
+func openTagWithID(html, id string) string {
+	needle := `id="` + id + `"`
+	at := strings.Index(html, needle)
+	if at < 0 {
+		return ""
+	}
+	start := strings.LastIndex(html[:at], "<")
+	end := strings.Index(html[at:], ">")
+	if start < 0 || end < 0 {
+		return ""
+	}
+	return html[start : at+end]
+}
+
+func scriptByID(t *testing.T, html, id string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?s)<script id="` + regexp.QuoteMeta(id) + `"[^>]*>(.*?)</script>`)
+	m := re.FindStringSubmatch(html)
+	if m == nil {
+		t.Fatalf("script %s missing", id)
+	}
+	return m[1]
 }
 
 func TestJobSurvivesRequestEnd(t *testing.T) {

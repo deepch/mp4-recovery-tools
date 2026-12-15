@@ -31,6 +31,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html {
   background: var(--bg);
 }
@@ -85,6 +89,7 @@ body {
   font-weight: 560;
   letter-spacing: -0.02em;
   line-height: 1.15;
+  overflow-wrap: anywhere;
 }
 
 .bench {
@@ -96,26 +101,76 @@ body {
 
 .only-working,
 .only-done,
-.only-failed {
+.only-failed,
+.only-chosen,
+.when-chosen,
+.when-done {
   display: none;
 }
 
 body:has(#view-working:checked) .only-idle,
 body:has(#view-done:checked) .only-idle,
-body:has(#view-failed:checked) .only-idle {
+body:has(#view-failed:checked) .only-idle,
+body:has(#view-chosen:checked) .only-idle {
   display: none;
 }
 
 body:has(#view-working:checked) .only-working,
 body:has(#view-done:checked) .only-done,
-body:has(#view-failed:checked) .only-failed {
+body:has(#view-failed:checked) .only-failed,
+body:has(#view-chosen:checked) .only-chosen {
   display: block;
 }
 
-.prompt {
+body:has(#view-chosen:checked) .when-chosen,
+body:has(#view-done:checked) .when-done {
+  display: block;
+}
+
+body:has(#view-chosen:checked) .actions.when-chosen,
+body:has(#view-done:checked) .actions.when-done,
+body:has(#view-done:checked) .status.when-done {
+  display: flex;
+}
+
+.prompt,
+.picked {
   margin: 0;
   font-size: 16px;
   font-weight: 640;
+}
+
+.tabbar {
+  display: flex;
+  gap: 4px;
+  margin: 0 0 14px;
+  border-bottom: 1px solid #2c313c;
+}
+
+.tabbar label {
+  margin: 0;
+  padding: 8px 12px 7px;
+  color: #9a978f;
+  font-size: 13px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+
+body:has(#sheet-file:checked) .tabbar label[for="sheet-file"],
+body:has(#sheet-problems:checked) .tabbar label[for="sheet-problems"],
+body:has(#sheet-structure:checked) .tabbar label[for="sheet-structure"] {
+  color: #eceae4;
+  border-bottom-color: #eceae4;
+}
+
+.sheet {
+  display: none;
+}
+
+body:has(#sheet-file:checked) .sheet-file,
+body:has(#sheet-problems:checked) .sheet-problems,
+body:has(#sheet-structure:checked) .sheet-structure {
+  display: block;
 }
 
 .explain,
@@ -247,6 +302,70 @@ body:has(#view-failed:checked) .only-failed {
   margin-top: 14px;
 }
 
+.track-fields {
+  display: grid;
+  grid-template-columns: 8.5rem minmax(0, 1fr);
+  gap: 2px 12px;
+  padding: 10px 0;
+  border-top: 1px solid #2c313c;
+  font-size: 13px;
+}
+
+.field-label {
+  color: #9a978f;
+}
+
+.field-value {
+  font-variant-numeric: tabular-nums;
+}
+
+.warn-head,
+.warn-row,
+.drop-head,
+.drop-row {
+  display: grid;
+  column-gap: 12px;
+  align-items: baseline;
+}
+
+.warn-head,
+.warn-row {
+  grid-template-columns: minmax(0, 1.2fr) 6.5rem minmax(0, 1.4fr);
+}
+
+.drop-head,
+.drop-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.warn-head,
+.drop-head {
+  margin-top: 12px;
+  color: #8e8b84;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.warn-row,
+.drop-row {
+  padding: 8px 0;
+  border-top: 1px solid #2c313c;
+  font-size: 13px;
+}
+
+.warn-head span:nth-child(2),
+.warn-row span:nth-child(2),
+.drop-head span:last-child,
+.drop-row span:last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.dropped-count {
+  color: #e08a45;
+}
+
 .track {
   display: grid;
   grid-template-columns: minmax(0, 9.5rem) minmax(0, 1fr) auto;
@@ -347,6 +466,12 @@ body:has(#view-failed:checked) .only-failed {
   margin-top: 14px;
 }
 
+.actions.when-chosen,
+.actions.when-done,
+.status.when-done {
+  display: none;
+}
+
 .btn {
   position: relative;
   display: inline-flex;
@@ -445,11 +570,20 @@ body:has(#view-failed:checked) .only-failed {
     grid-template-columns: 1fr 1fr;
   }
 
-  .track {
+  .track,
+  .track-fields {
     display: flex;
     flex-wrap: wrap;
     gap: 6px 10px;
     align-items: center;
+  }
+
+  .warn-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .warn-row span:nth-child(2) {
+    text-align: left;
   }
 
   .kind {
