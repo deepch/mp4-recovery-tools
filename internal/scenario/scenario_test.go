@@ -163,6 +163,10 @@ func scenarios(seed []byte) []scenario {
 		{"brand-dash", func(t *testing.T) { brandDash(t, seed) }},
 		{"track-g711", func(t *testing.T) { trackG711(t, seed) }},
 		{"heif-no-moov", func(t *testing.T) { heifNoMoov(t) }},
+		{"moov-renamed-free", func(t *testing.T) { moovRenamedFree(t, seed) }},
+		{"moov-size-short", func(t *testing.T) { moovSizeShort(t, seed) }},
+		{"stco-nearby-shift", func(t *testing.T) { stcoNearbyShift(t, seed) }},
+		{"mdat-hole", func(t *testing.T) { mdatHole(t, seed) }},
 	}
 }
 

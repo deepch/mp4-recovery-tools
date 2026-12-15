@@ -42,23 +42,11 @@ func Run(ctx context.Context, in Input, dst io.WriteSeeker) (report.Report, erro
 		return rep, asCode(err, report.ErrNotMP4)
 	}
 	origSize := in.Size
-	r := in.R
-	size := in.Size
-	off := identify.ContentOffset(in.R, in.Size)
-	if off > 0 && off < in.Size-8 {
-		r = io.NewSectionReader(in.R, off, in.Size-off)
-		size = in.Size - off
-	} else {
-		off = 0
-	}
-	tree, err := boxtree.Walk(r, size, boxtree.Options{ScanLimit: shiftedLimit(in.ScanLimit, off)})
+	r, size, tree, err := openTree(in)
 	if err != nil {
 		wipe(dst)
 		rep.Warnings = dedupe(warningsOf(tree))
 		return rep, err
-	}
-	if off > 0 {
-		tree.Warnings = append(tree.Warnings, report.Warning{Code: report.WarnResync, Offset: off})
 	}
 	if err := ctx.Err(); err != nil {
 		wipe(dst)
@@ -140,6 +128,33 @@ func fill(input int64, tree *boxtree.Tree, built rebuild.Result) report.Report {
 		}
 	}
 	return rep
+}
+
+// openTree walks the file. A prefix is skipped when the movie offsets name
+// samples in that sliced view. When they do not, and the unsliced file does,
+// the bytes did not move and the original offsets are kept.
+func openTree(in Input) (io.ReaderAt, int64, *boxtree.Tree, error) {
+	off := identify.ContentOffset(in.R, in.Size)
+	if off <= 0 || off >= in.Size-8 {
+		tree, err := boxtree.Walk(in.R, in.Size, boxtree.Options{ScanLimit: in.ScanLimit})
+		return in.R, in.Size, tree, err
+	}
+	sliced := io.NewSectionReader(in.R, off, in.Size-off)
+	ssize := in.Size - off
+	stree, serr := boxtree.Walk(sliced, ssize, boxtree.Options{ScanLimit: shiftedLimit(in.ScanLimit, off)})
+	if serr != nil {
+		return sliced, ssize, stree, serr
+	}
+	if salvage.SampleOffsetsMatch(sliced, ssize, stree) {
+		stree.Warnings = append(stree.Warnings, report.Warning{Code: report.WarnResync, Offset: off})
+		return sliced, ssize, stree, nil
+	}
+	ftree, ferr := boxtree.Walk(in.R, in.Size, boxtree.Options{ScanLimit: in.ScanLimit})
+	if ferr == nil && salvage.SampleOffsetsMatch(in.R, in.Size, ftree) {
+		return in.R, in.Size, ftree, nil
+	}
+	stree.Warnings = append(stree.Warnings, report.Warning{Code: report.WarnResync, Offset: off})
+	return sliced, ssize, stree, nil
 }
 
 func shiftedLimit(limit, off int64) int64 {

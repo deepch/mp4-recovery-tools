@@ -83,6 +83,7 @@ type collector struct {
 	out       Media
 	shift     int64
 	shiftFrom int64
+	nudge     int64
 }
 
 func (c *collector) warn(code string, detail string) {
@@ -436,6 +437,10 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 			c.warn(report.WarnSampleOutOfRange, info.fourcc)
 		}
 	}
+	lengthDropped := 0
+	if lengthPrefixed(info.fourcc) {
+		locs, lengthDropped = c.dropBadLengths(locs)
+	}
 	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)), len(sizes))
 	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes), mediaDuration(info, durs, len(sizes)))
 	useNAL := !info.hasSync
@@ -496,7 +501,32 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	if len(locs) != len(sizes) {
 		inconsistent = true
 	}
-	return samples, dropped, inconsistent, writeCtts
+	return samples, dropped + lengthDropped, inconsistent, writeCtts
+}
+
+// dropBadLengths removes AVC or HEVC samples whose length prefix does not
+// match when other samples in the same track still match. A track whose
+// every sample fails is left unchanged.
+func (c *collector) dropBadLengths(locs []located) ([]located, int) {
+	if len(locs) == 0 {
+		return locs, 0
+	}
+	pass := 0
+	for _, loc := range locs {
+		if c.lengthOK(loc.off, loc.size) {
+			pass++
+		}
+	}
+	if pass == 0 || pass == len(locs) {
+		return locs, 0
+	}
+	kept := make([]located, 0, pass)
+	for _, loc := range locs {
+		if c.lengthOK(loc.off, loc.size) {
+			kept = append(kept, loc)
+		}
+	}
+	return kept, len(locs) - pass
 }
 
 func (c *collector) place(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
@@ -1349,10 +1379,23 @@ func (c *collector) rawChunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int6
 }
 
 func (c *collector) moved(off int64) int64 {
-	if c == nil || c.shift <= 0 || off < c.shiftFrom || off < c.shift {
+	if c == nil {
 		return off
 	}
-	return off - c.shift
+	if c.shift > 0 && off >= c.shiftFrom && off >= c.shift {
+		off -= c.shift
+	}
+	if c.nudge == 0 {
+		return off
+	}
+	next := off + c.nudge
+	if c.nudge > 0 && next < off {
+		return off
+	}
+	if c.nudge < 0 && next > off {
+		return off
+	}
+	return next
 }
 
 func rangesFromTable(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {

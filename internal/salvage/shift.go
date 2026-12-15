@@ -2,6 +2,7 @@ package salvage
 
 import (
 	"encoding/binary"
+	"io"
 
 	"github.com/deepch/mp4-recovery-tools/internal/boxtree"
 	"github.com/deepch/vdk/format/mp4"
@@ -10,6 +11,9 @@ import (
 
 // probeChunks is how many leading chunks are checked for a length prefix.
 const probeChunks = 4
+
+// nearbyWindow is the farthest a shared chunk delta may sit from the stored offset.
+const nearbyWindow = 4096
 
 // sampleAt is one sample whose file offset may move with a candidate shift.
 // base is the stored file offset the shift applies to. For a chunk it is the
@@ -33,10 +37,22 @@ func (s shift) adjust(p sampleAt) int64 {
 	return p.off - s.amount
 }
 
-// prepareShift subtracts an overlap from sample file offsets when that
-// overlap is what made the tables point past the real samples.
-// Offsets that already name those samples stay where they are.
+// prepareShift moves sample file offsets when the stored ones miss the
+// samples. An overlap is subtracted first. Offsets that already name the
+// samples stay where they are. A single nearby delta is applied only when
+// the length prefixes agree and the delta is within nearbyWindow.
 func (c *collector) prepareShift() {
+	if c == nil || c.tree == nil {
+		return
+	}
+	c.prepareOverlap()
+	if c.shift != 0 {
+		return
+	}
+	c.prepareNearby()
+}
+
+func (c *collector) prepareOverlap() {
 	if c == nil || c.tree == nil || len(c.tree.Overlaps) == 0 {
 		return
 	}
@@ -276,6 +292,69 @@ func (c *collector) lengthPrefixedID(id uint32) bool {
 		return lengthPrefixed(fourcc)
 	}
 	return false
+}
+
+// prepareNearby adds one delta shared by the first chunk starts.
+// The search stays inside nearbyWindow and does not look for a box type.
+func (c *collector) prepareNearby() {
+	probes := c.chunkProbes()
+	if len(probes) == 0 || c.lengthsMatch(probes, shift{}) {
+		return
+	}
+	delta, ok := c.oneDelta(probes)
+	if !ok {
+		return
+	}
+	c.nudge = delta
+}
+
+func (c *collector) oneDelta(probes []sampleAt) (int64, bool) {
+	found := 0
+	var hit int64
+	for d := int64(-nearbyWindow); d <= nearbyWindow; d++ {
+		if d == 0 || !c.deltaMatches(probes, d) {
+			continue
+		}
+		found++
+		hit = d
+		if found > 1 {
+			return 0, false
+		}
+	}
+	if found != 1 {
+		return 0, false
+	}
+	return hit, true
+}
+
+func (c *collector) deltaMatches(probes []sampleAt, d int64) bool {
+	for _, p := range probes {
+		off := p.off + d
+		if d < 0 && off > p.off {
+			return false
+		}
+		if d > 0 && off < p.off {
+			return false
+		}
+		if !c.lengthOK(off, p.size) {
+			return false
+		}
+	}
+	return len(probes) > 0
+}
+
+// SampleOffsetsMatch reports whether the movie's stored AVC or HEVC chunk
+// offsets already name length-prefixed samples in r.
+func SampleOffsetsMatch(r io.ReaderAt, size int64, tree *boxtree.Tree) bool {
+	if r == nil || tree == nil || tree.Movie == nil || tree.Moov == nil {
+		return false
+	}
+	c := &collector{r: r, size: size, tree: tree}
+	probes := c.chunkProbes()
+	if len(probes) == 0 {
+		return false
+	}
+	return c.lengthsMatch(probes, shift{})
 }
 
 func (c *collector) lengthsMatch(probes []sampleAt, s shift) bool {
