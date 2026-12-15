@@ -77,13 +77,15 @@ func Collect(r io.ReaderAt, size int64, tree *boxtree.Tree) Media {
 }
 
 type collector struct {
-	r         io.ReaderAt
-	size      int64
-	tree      *boxtree.Tree
-	out       Media
-	shift     int64
-	shiftFrom int64
-	nudge     int64
+	r          io.ReaderAt
+	size       int64
+	tree       *boxtree.Tree
+	out        Media
+	shift      int64
+	shiftFrom  int64
+	nudge      int64
+	videoCodec av.CodecData
+	videoFour  string
 }
 
 func (c *collector) warn(code string, detail string) {
@@ -116,6 +118,9 @@ func (c *collector) collect() {
 		}
 	case c.tree.Movie != nil:
 		c.fromMovie()
+	}
+	if !c.out.EncryptedOnly {
+		c.recoverVideo()
 	}
 	if c.playable() || c.out.EncryptedOnly {
 		return
@@ -244,17 +249,34 @@ func (c *collector) fromMovie() {
 			info.fourcc = "hvc1"
 			c.warn(report.WarnHVCCBuilt, "hvcC was built from the bitstream")
 		}
+		if info.kind == "video" && info.codec != nil {
+			c.videoCodec = info.codec
+			c.videoFour = info.fourcc
+		}
 		if info.kind == "video" && len(samples) > 0 && !anyKey(samples) {
 			c.warn(report.WarnNoKeyframe, info.fourcc)
 			dropped += len(samples)
 			samples = nil
+			// These samples chained. Dropping them for a missing keyframe
+			// is not a broken index, so the media scan must not put them back.
+			c.videoCodec = nil
+			c.videoFour = ""
 		}
 		if len(samples) == 0 {
 			c.removed(info.kind)
 			continue
 		}
+		if info.kind == "video" && lengthPrefixed(info.fourcc) {
+			info.codec = preferParameters(info.codec, samples, info.fourcc)
+			c.videoCodec = info.codec
+			c.videoFour = info.fourcc
+		}
 		if c.noteEdit(tr, node, info.kind) {
 			c.removed(info.kind)
+			if info.kind == "video" {
+				c.videoCodec = nil
+				c.videoFour = ""
+			}
 			continue
 		}
 		c.out.Tracks = append(c.out.Tracks, Track{
@@ -443,7 +465,7 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	}
 	lengthDropped := 0
 	if lengthPrefixed(info.fourcc) {
-		locs, lengthDropped = c.dropBadLengths(locs)
+		locs, lengthDropped = c.dropBadLengths(locs, info.fourcc)
 	}
 	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)), len(sizes))
 	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes), mediaDuration(info, durs, len(sizes)))
@@ -508,29 +530,36 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	return samples, dropped + lengthDropped, inconsistent, writeCtts
 }
 
-// dropBadLengths removes AVC or HEVC samples whose length prefix does not
-// match when other samples in the same track still match. A track whose
-// every sample fails is left unchanged.
-func (c *collector) dropBadLengths(locs []located) ([]located, int) {
+// dropBadLengths keeps an AVC or HEVC sample only when every length prefix
+// in it chains. A sample that does not chain is dropped, and so is every
+// later sample until the next IDR. Zero chaining samples drop the track.
+func (c *collector) dropBadLengths(locs []located, fourcc string) ([]located, int) {
 	if len(locs) == 0 {
 		return locs, 0
 	}
-	pass := 0
-	for _, loc := range locs {
-		if c.lengthOK(loc.off, loc.size) {
-			pass++
+	type judged struct {
+		loc located
+		ok  bool
+		idr bool
+	}
+	rows := make([]judged, len(locs))
+	for i, loc := range locs {
+		ok, idr := c.sampleChains(loc.off, loc.size, fourcc)
+		rows[i] = judged{loc: loc, ok: ok, idr: idr}
+	}
+	kept := make([]located, 0, len(locs))
+	dropped := 0
+	skip := false
+	for _, row := range rows {
+		if !row.ok || (skip && !row.idr) {
+			dropped++
+			skip = true
+			continue
 		}
+		skip = false
+		kept = append(kept, row.loc)
 	}
-	if pass == 0 || pass == len(locs) {
-		return locs, 0
-	}
-	kept := make([]located, 0, pass)
-	for _, loc := range locs {
-		if c.lengthOK(loc.off, loc.size) {
-			kept = append(kept, loc)
-		}
-	}
-	return kept, len(locs) - pass
+	return kept, dropped
 }
 
 func (c *collector) place(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
@@ -1100,7 +1129,9 @@ func avcFromSamples(samples []Sample) (av.CodecData, bool) {
 			switch n[0] & 0x1f {
 			case 7:
 				if sps == nil {
-					sps = append([]byte{}, n...)
+					if _, err := h264parser.ParseSPS(n); err == nil {
+						sps = append([]byte{}, n...)
+					}
 				}
 			case 8:
 				if pps == nil {
@@ -1136,7 +1167,9 @@ func hevcFromSamples(samples []Sample) (av.CodecData, bool) {
 				}
 			case 33:
 				if sps == nil {
-					sps = append([]byte{}, n...)
+					if _, err := h265parser.ParseSPS(n); err == nil {
+						sps = append([]byte{}, n...)
+					}
 				}
 			case 34:
 				if pps == nil {

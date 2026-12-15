@@ -146,8 +146,9 @@ func stcoNearbyShift(t *testing.T, seed []byte) {
 	})
 }
 
-// mdatHole drops samples whose bytes were zeroed and keeps the samples on
-// either side.
+// mdatHole zeros one non-IDR picture. That picture is dropped, and so is
+// every later picture until the next IDR. Pictures before the hole stay.
+// This seed has a single leading IDR, so the tail does not come back.
 func mdatHole(t *testing.T, seed []byte) {
 	spans := videoSpans(t, seed)
 	if len(spans) < 5 {
@@ -166,7 +167,7 @@ func mdatHole(t *testing.T, seed []byte) {
 	got := videoSampleList(t, out)
 	var want [][]byte
 	for i, sp := range spans {
-		if i == broken {
+		if i >= broken {
 			continue
 		}
 		want = append(want, seed[sp.off:sp.off+sp.size])
