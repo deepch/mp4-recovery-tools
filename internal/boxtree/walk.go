@@ -64,8 +64,9 @@ type Tree struct {
 	UUIDs         [][]byte
 }
 
-// Walk reads headers from r. It does not stop at the first bad box, and it
-// does not read an mdat body into memory.
+// Walk reads headers from r. Top-level headers come from mp4io.ScanBoxes.
+// Nested boxes are read in this package. The walk does not stop at the first
+// bad box, and it does not read an mdat body into memory.
 func Walk(r io.ReaderAt, size int64, opt Options) (*Tree, error) {
 	t := &Tree{Kind: identify.KindUnknown}
 	if r == nil || size < 0 {
@@ -133,6 +134,7 @@ func (t *Tree) noteLimit(detail string) {
 
 func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Options) ([]*Node, error) {
 	var nodes []*Node
+	var tops topCursor
 	pos := start
 	gap := int64(-1)
 	for pos+8 <= end {
@@ -143,7 +145,13 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 			t.noteLimit("too wide")
 			break
 		}
-		h, ok := readHeader(r, pos, end)
+		var h header
+		var ok bool
+		if top {
+			h, ok = tops.next(r, pos, end)
+		} else {
+			h, ok = readHeader(r, pos, end)
+		}
 		if !ok {
 			if !top {
 				if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
@@ -408,6 +416,100 @@ type header struct {
 	size int64
 	hdr  int
 	over bool
+}
+
+// topCursor reads one top-level range with mp4io.ScanBoxes.
+// ScanBoxes starts at offset 0, so the cursor shifts the reader.
+// A span this walk clips is dropped, and the next header is read again.
+// Nested boxes do not use the cursor.
+type topCursor struct {
+	base  int64
+	spans []mp4io.BoxSpan
+	i     int
+	live  bool
+}
+
+func (c *topCursor) next(r io.ReaderAt, pos, end int64) (header, bool) {
+	if c.live && c.i < len(c.spans) {
+		sp := c.spans[c.i]
+		if c.base+sp.Offset == pos {
+			c.i++
+			h, ok := headerFromSpan(sp)
+			if !ok {
+				c.live = false
+			}
+			return h, ok
+		}
+	}
+	if pos < 0 || pos > end || end-pos < 8 {
+		return header{}, false
+	}
+	spans, err := mp4io.ScanBoxes(atOffset{r: r, base: pos}, end-pos)
+	c.base = pos
+	c.spans = nil
+	c.i = 0
+	c.live = false
+	if err != nil && len(spans) == 0 {
+		// A size below 8 or a short read is not a box. The caller moves one byte.
+		return header{}, false
+	}
+	if len(spans) == 0 || spans[0].Offset != 0 {
+		return header{}, false
+	}
+	// When err is set, spans are the headers before the failing one.
+	// Those headers stay. The walk reads the gap again on the next call.
+	c.spans = spans
+	c.live = true
+	c.i = 1
+	h, ok := headerFromSpan(spans[0])
+	if !ok {
+		c.live = false
+		return header{}, false
+	}
+	return h, true
+}
+
+func headerFromSpan(sp mp4io.BoxSpan) (header, bool) {
+	if sp.HeaderOnly || sp.HeaderSize < 8 {
+		return header{}, false
+	}
+	fourcc := fourFromTag(sp.Tag)
+	if !printable(fourcc) {
+		return header{}, false
+	}
+	h := header{four: fourcc, hdr: sp.HeaderSize, over: sp.Truncated}
+	if sp.SizeIsEOF {
+		h.size = 0
+		return h, true
+	}
+	if sp.Size < int64(sp.HeaderSize) {
+		return header{}, false
+	}
+	h.size = sp.Size
+	return h, true
+}
+
+func fourFromTag(tag mp4io.Tag) [4]byte {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], uint32(tag))
+	return b
+}
+
+// atOffset lets ScanBoxes, which always starts at 0, read from base.
+type atOffset struct {
+	r    io.ReaderAt
+	base int64
+}
+
+func (a atOffset) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || a.r == nil {
+		return 0, io.EOF
+	}
+	at := a.base + off
+	if at < a.base {
+		return 0, io.EOF
+	}
+	return a.r.ReadAt(p, at)
 }
 
 func readHeader(r io.ReaderAt, off, end int64) (header, bool) {

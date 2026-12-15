@@ -9,6 +9,30 @@ import (
 	"github.com/deepch/mp4-recovery-tools/internal/report"
 )
 
+func TestSizeBelowEightDoesNotFail(t *testing.T) {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint32(b[:4], 4)
+	copy(b[4:], "free")
+	tree, err := Walk(bytes.NewReader(b), int64(len(b)), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tree.Root) != 0 {
+		t.Fatalf("size below 8 produced a box: %+v", tree.Root[0])
+	}
+}
+
+func TestShortTailDoesNotFail(t *testing.T) {
+	file := append(box("free", nil), 0x01, 0x02, 0x03)
+	tree, err := Walk(bytes.NewReader(file), int64(len(file)), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tree.Root) != 1 || tree.Root[0].Truncated || tree.Root[0].Actual != 8 {
+		t.Fatalf("root %+v", tree.Root)
+	}
+}
+
 func TestHeaderShorterThanEight(t *testing.T) {
 	tree, err := Walk(bytes.NewReader([]byte{1, 2, 3, 4}), 4, Options{})
 	if err != nil {
