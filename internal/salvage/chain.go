@@ -269,7 +269,9 @@ func (c *collector) videoFromIndex() (*Track, bool) {
 		if len(body) == 0 {
 			continue
 		}
-		units = append(units, chooseWalk(body).units...)
+		// avcC is already known, so a later picture is still worth the walk.
+		// The blind scan stops after 64 KiB of noise. This one does not.
+		units = append(units, chooseWalk(body, len(body)).units...)
 	}
 	videos := unitsFromIDR(videoUnits(units))
 	if len(videos) == 0 {

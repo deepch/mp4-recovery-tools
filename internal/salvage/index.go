@@ -49,7 +49,7 @@ func (c *collector) scanElementary() {
 		if len(body) == 0 {
 			continue
 		}
-		units = append(units, chooseWalk(body).units...)
+		units = append(units, chooseWalk(body, slideMax).units...)
 	}
 	c.finishIndex(units)
 }
@@ -74,9 +74,9 @@ func (c *collector) mdatPayload(m *boxtree.Node) []byte {
 	return b
 }
 
-func chooseWalk(body []byte) indexWalk {
-	lengthWalk := walkPayload(body, false)
-	annexWalk := walkPayload(body, true)
+func chooseWalk(body []byte, slide int) indexWalk {
+	lengthWalk := walkPayload(body, false, slide)
+	annexWalk := walkPayload(body, true, slide)
 	if !annexEligible(body, lengthWalk, annexWalk) {
 		return lengthWalk
 	}
@@ -116,7 +116,7 @@ func startsWithStartCode(body []byte) bool {
 	return startCode(body, 0) > 0
 }
 
-func walkPayload(body []byte, annex bool) indexWalk {
+func walkPayload(body []byte, annex bool, slide int) indexWalk {
 	var w indexWalk
 	off := 0
 	for off < len(body) {
@@ -135,7 +135,7 @@ func walkPayload(body []byte, annex bool) indexWalk {
 			off = end
 			continue
 		}
-		next, ok := nextSample(body, off, annex)
+		next, ok := nextSample(body, off, annex, slide)
 		if !ok {
 			break
 		}
@@ -162,8 +162,11 @@ func noteVideo(w *indexWalk, nals [][]byte) {
 	}
 }
 
-func nextSample(body []byte, off int, annex bool) (int, bool) {
-	limit := off + 1 + slideMax
+func nextSample(body []byte, off int, annex bool, slide int) (int, bool) {
+	if slide < 1 {
+		slide = slideMax
+	}
+	limit := off + 1 + slide
 	if limit > len(body) {
 		limit = len(body)
 	}

@@ -47,14 +47,22 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 		usable, promised, mono := scoreMoov(m, t.Mdat)
 		good = append(good, moovCand{n: n, m: m, usable: usable, promised: promised, mono: mono})
 	}
-	// A scored moov wins. A free or skip body is the movie only when no real
-	// moov yields samples. A parsed moov that could not be scored, such as one
-	// whose chunk offsets are 64-bit, is still the movie.
+	// A copy with a parameter set and chaining pictures wins. A real moov
+	// wins a tie. A free or skip body is the movie when it is that copy,
+	// or when no real moov yields samples. A parsed moov that could not be
+	// scored, such as one whose chunk offsets are 64-bit, is still the movie.
+	hidden := t.disguisedMovies(r)
+	if len(hidden) > 0 || len(good) > 1 {
+		if best, ok := t.pickDescribed(r, good, hidden); ok {
+			t.installDescribed(best, good, hidden)
+			return
+		}
+	}
 	if best, ok := pickUsable(good); ok {
 		t.useMoov(best, good)
 		return
 	}
-	if best, ok := pickUsable(t.disguisedMovies(r)); ok {
+	if best, ok := pickUsable(hidden); ok {
 		t.Moov = best.n
 		t.Movie = best.m
 		t.Kind = identify.KindProgressive
