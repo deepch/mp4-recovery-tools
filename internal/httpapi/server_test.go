@@ -214,6 +214,78 @@ func TestServedPageStartsJob(t *testing.T) {
 	}
 }
 
+func TestRepairBench(t *testing.T) {
+	srv := newTest(t, Config{MaxBytes: 1 << 20})
+	page := get(srv, "/")
+	if page.Code != 200 {
+		t.Fatalf("page %d", page.Code)
+	}
+	body := page.Body.String()
+	cssRes := get(srv, "/styles.css")
+	if cssRes.Code != 200 {
+		t.Fatalf("css %d", cssRes.Code)
+	}
+	css := cssRes.Body.String()
+	for _, color := range []string{"#101218", "#181b22", "#2c313c", "#eceae4", "#9a978f", "#f0c08a", "#3dbe8b", "#e08a45"} {
+		if !strings.Contains(css, color) {
+			t.Fatalf("stylesheet missing %s", color)
+		}
+	}
+	for _, pale := range []string{"#f1f5f9", "#ffffff", "#f8fafc"} {
+		if strings.Contains(strings.ToLower(css), pale) {
+			t.Fatalf("stylesheet still uses pale %s", pale)
+		}
+	}
+	if !strings.Contains(css, "monospace") {
+		t.Fatal("box list is not monospace")
+	}
+	if !strings.Contains(css, ".box-off") || !strings.Contains(css, ".box-size") || !strings.Contains(css, "text-align: right") {
+		t.Fatal("offset and size are not aligned right")
+	}
+	if !strings.Contains(css, "1fr 1fr") {
+		t.Fatal("narrow layout does not wrap the figures")
+	}
+	if !strings.Contains(css, ".mark-saved") || !strings.Contains(css, ".mark-part") || !strings.Contains(css, ".mark-failed") {
+		t.Fatal("saved, saved in part, and failure marks are missing")
+	}
+	if !strings.Contains(css, ".btn-primary") || !strings.Contains(css, "border-radius: 999px") {
+		t.Fatal("download is not a pill")
+	}
+	if !strings.Contains(css, ".btn-quiet") {
+		t.Fatal("another file is not a quiet outline")
+	}
+	sectionAt := strings.Index(body, "only-done")
+	if sectionAt < 0 {
+		t.Fatal("done section missing")
+	}
+	section := body[sectionAt:]
+	bar := strings.Index(section, `id="file-bar"`)
+	input := strings.Index(section, `id="done-input"`)
+	kept := strings.Index(section, `id="done-kept"`)
+	duration := strings.Index(section, `id="done-duration"`)
+	dropped := strings.Index(section, `id="done-dropped"`)
+	if bar < 0 || input < 0 || kept < 0 || duration < 0 || dropped < 0 || bar > input || input > kept || kept > duration || duration > dropped {
+		t.Fatalf("result order bar=%d input=%d kept=%d duration=%d dropped=%d", bar, input, kept, duration, dropped)
+	}
+	if strings.Contains(section[:bar], "<canvas") {
+		t.Fatal("a chart canvas comes before the container bar")
+	}
+	for _, piece := range []string{`id="download"`, "Download", `id="another"`, "Another file", "btn-primary", "btn-quiet"} {
+		if !strings.Contains(section, piece) {
+			t.Fatalf("done actions missing %s", piece)
+		}
+	}
+	if !strings.Contains(body, "#d7d2c8") || !strings.Contains(body, "#7d8cff") || !strings.Contains(body, "#3d4658") {
+		t.Fatal("container bar colors are missing")
+	}
+	if !strings.Contains(body, `+ " / " +`) {
+		t.Fatal("track count is not kept / dropped")
+	}
+	if strings.Contains(body, "fully restored") {
+		t.Fatal("served page claims a full restore")
+	}
+}
+
 func TestJobSurvivesRequestEnd(t *testing.T) {
 	srv := newTest(t, Config{MaxBytes: 1 << 20})
 	seed, err := os.ReadFile(filepath.Join(moduleRoot(t), "testdata", "seed", "minimal.mp4"))
