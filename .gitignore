@@ -26,6 +26,10 @@ profile.cov
 go.work
 go.work.sum
 
+# Local packaging output
+/dist/
+/build/
+
 # env file
 .env
 
