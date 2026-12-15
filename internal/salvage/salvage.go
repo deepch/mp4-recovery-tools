@@ -356,6 +356,13 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 	}
 	codec, fourcc, kind, err := codecOf(tr)
 	if err != nil {
+		if errors.Is(err, mp4.ErrEncrypted) {
+			info.encrypted = true
+			info.fourcc = fourcc
+			info.kind = kind
+			info.detail = frmaDetail(tr, raw)
+			return info, true
+		}
 		var ce *report.CodeError
 		if errors.As(err, &ce) && ce.Code == report.WarnParamSetsMissing && (fourcc == "avc1" || fourcc == "hvc1") {
 			info.fourcc = fourcc
@@ -382,6 +389,9 @@ func (c *collector) inspect(tr *mp4io.Track, node *boxtree.Node) (entryInfo, boo
 	}
 	if info.fourcc == "ulaw" || info.fourcc == "alaw" {
 		info.frameTicks = 1
+	}
+	if info.fourcc == "Opus" {
+		info.frameTicks = 960
 	}
 	if st := sampleTable(tr); st != nil && st.SyncSample != nil {
 		info.hasSync = true
@@ -1382,64 +1392,115 @@ func (c *collector) trakBytes(n *boxtree.Node) []byte {
 }
 
 func codecOf(tr *mp4io.Track) (av.CodecData, string, string, error) {
-	st := sampleTable(tr)
-	if st == nil || st.SampleDesc == nil {
+	fourcc, kind := sampleEntry(tr)
+	if fourcc == "" {
 		return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
 	}
+	cd, err := mp4.CodecDataFromTrack(tr)
+	if err == nil {
+		return cd, writtenFourCC(fourcc), kind, nil
+	}
+	if errors.Is(err, mp4.ErrInBandConfig) {
+		return nil, "avc1", "video", report.Errorf(report.WarnParamSetsMissing, "avcC")
+	}
+	if errors.Is(err, mp4.ErrEncrypted) {
+		return nil, fourcc, kind, err
+	}
+	if errors.Is(err, mp4.ErrUnsupportedSample) {
+		if kept, name, audioKind, ok := uniformG711(tr); ok {
+			return kept, name, audioKind, nil
+		}
+		return nil, fourcc, kind, report.Errorf(report.WarnCodecUnsupported, "%s", fourcc)
+	}
+	if detail, out, ok := missingParameterSets(tr); ok {
+		return nil, out, "video", report.Errorf(report.WarnParamSetsMissing, "%s", detail)
+	}
+	return nil, writtenFourCC(fourcc), kind, err
+}
+
+func sampleEntry(tr *mp4io.Track) (string, string) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return "", ""
+	}
 	sd := st.SampleDesc
-	if sd.AVC1Desc != nil {
-		return avcCodec(sd.AVC1Desc)
-	}
-	if sd.HV1Desc != nil {
-		return hevcCodec(sd.HV1Desc)
-	}
-	if sd.MP4ADesc != nil {
-		return aacCodec(sd.MP4ADesc)
-	}
-	if sd.G711Desc != nil {
-		return g711Codec(sd.G711Desc)
-	}
-	for _, u := range sd.Unknowns {
-		d, ok := u.(*mp4io.Dummy)
-		if !ok {
-			continue
+	switch {
+	case sd.AVC1Desc != nil:
+		return "avc1", "video"
+	case sd.HV1Desc != nil:
+		if sd.HV1Desc.Format == mp4io.HEV1InBand {
+			return "hev1", "video"
 		}
-		tag := tagString(d.Tag_)
-		switch tag {
-		case "avc1", "avc3":
-			var desc mp4io.AVC1Desc
-			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
-				return nil, tag, "video", err
-			}
-			cd, _, _, err := avcCodec(&desc)
-			if err != nil {
-				return nil, "avc1", "video", err
-			}
-			return cd, "avc1", "video", nil
-		case "hvc1", "hev1":
-			var desc mp4io.HV1Desc
-			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
-				return nil, tag, "video", err
-			}
-			cd, _, _, err := hevcCodec(&desc)
-			if err != nil {
-				return nil, "hvc1", "video", err
-			}
-			return cd, "hvc1", "video", nil
-		case "mp4a":
-			var desc mp4io.MP4ADesc
-			if _, err := desc.Unmarshal(d.Data, 0); err != nil {
-				return nil, tag, "audio", err
-			}
-			return aacCodec(&desc)
+		return "hvc1", "video"
+	case sd.MP4ADesc != nil:
+		return "mp4a", "audio"
+	case sd.G711Desc != nil:
+		switch sd.G711Desc.Format {
+		case mp4io.ALAW:
+			return "alaw", "audio"
+		case mp4io.ULAW:
+			return "ulaw", "audio"
 		default:
-			if tag == "encv" || tag == "enca" {
-				continue
-			}
-			return nil, tag, "", report.Errorf(report.WarnCodecUnsupported, "%s", tag)
+			return "g711", "audio"
 		}
 	}
-	return nil, "", "", report.Errorf(report.WarnCodecUnsupported, "no sample entry")
+	if len(sd.Unknowns) == 0 {
+		return "", ""
+	}
+	d, ok := sd.Unknowns[0].(*mp4io.Dummy)
+	if !ok {
+		return "", ""
+	}
+	tag := tagString(d.Tag_)
+	switch tag {
+	case "avc1", "avc3", "hvc1", "hev1":
+		return tag, "video"
+	case "mp4a", "alaw", "ulaw", "Opus":
+		return tag, "audio"
+	default:
+		return tag, ""
+	}
+}
+
+func writtenFourCC(fourcc string) string {
+	switch fourcc {
+	case "avc3":
+		return "avc1"
+	case "hev1":
+		return "hvc1"
+	default:
+		return fourcc
+	}
+}
+
+// uniformG711 keeps a G.711 track CodecDataFromTrack refuses.
+// The library reads only 8 kHz mono with one size per sample.
+// A constant stsz is still one byte per sample, and those tracks stay.
+func uniformG711(tr *mp4io.Track) (av.CodecData, string, string, bool) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil || st.SampleDesc.G711Desc == nil {
+		return nil, "", "", false
+	}
+	cd, name, kind, err := g711Codec(st.SampleDesc.G711Desc)
+	if err != nil {
+		return nil, "", "", false
+	}
+	return cd, name, kind, true
+}
+
+func missingParameterSets(tr *mp4io.Track) (string, string, bool) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return "", "", false
+	}
+	sd := st.SampleDesc
+	if sd.AVC1Desc != nil && (sd.AVC1Desc.Conf == nil || len(sd.AVC1Desc.Conf.Data) == 0) {
+		return "avcC", "avc1", true
+	}
+	if sd.HV1Desc != nil && (sd.HV1Desc.Conf == nil || len(sd.HV1Desc.Conf.Data) == 0) {
+		return "hvcC", "hvc1", true
+	}
+	return "", "", false
 }
 
 func g711Codec(d *mp4io.G711Desc) (av.CodecData, string, string, error) {
@@ -1546,43 +1607,6 @@ func (c *collector) rawAudioLayout(fourcc string, st *mp4io.SampleTable, sizes [
 		return 0, false
 	}
 	return m.Offset + int64(m.HeaderLen), true
-}
-
-func avcCodec(d *mp4io.AVC1Desc) (av.CodecData, string, string, error) {
-	if d == nil || d.Conf == nil || len(d.Conf.Data) == 0 {
-		return nil, "avc1", "video", report.Errorf(report.WarnParamSetsMissing, "avcC")
-	}
-	cd, err := h264parser.NewCodecDataFromAVCDecoderConfRecord(d.Conf.Data)
-	if err != nil {
-		return nil, "avc1", "video", err
-	}
-	return cd, "avc1", "video", nil
-}
-
-func hevcCodec(d *mp4io.HV1Desc) (av.CodecData, string, string, error) {
-	if d == nil || d.Conf == nil || len(d.Conf.Data) == 0 {
-		return nil, "hvc1", "video", report.Errorf(report.WarnParamSetsMissing, "hvcC")
-	}
-	cd, err := h265parser.NewCodecDataFromAVCDecoderConfRecord(d.Conf.Data)
-	if err != nil {
-		return nil, "hvc1", "video", err
-	}
-	return cd, "hvc1", "video", nil
-}
-
-func aacCodec(d *mp4io.MP4ADesc) (av.CodecData, string, string, error) {
-	if d == nil || d.Conf == nil || len(d.Conf.DecConfig) == 0 {
-		return nil, "mp4a", "audio", report.Errorf(report.WarnAACConfigMissing, "esds")
-	}
-	cfg, err := aacparser.ParseMPEG4AudioConfigBytes(d.Conf.DecConfig)
-	if err != nil {
-		return nil, "mp4a", "audio", err
-	}
-	cd, err := aacparser.NewCodecDataFromMPEG4AudioConfig(cfg)
-	if err != nil {
-		return nil, "mp4a", "audio", err
-	}
-	return cd, "mp4a", "audio", nil
 }
 
 func tagString(t mp4io.Tag) string {
