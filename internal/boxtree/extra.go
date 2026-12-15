@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/deepch/mp4-recovery-tools/internal/identify"
 	"github.com/deepch/mp4-recovery-tools/internal/report"
 	"github.com/deepch/vdk/format/mp4"
 	"github.com/deepch/vdk/format/mp4/mp4io"
@@ -26,8 +27,6 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 		if report.Has(t.Warnings, report.WarnBoxTooDeep) {
 			return
 		}
-		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovMissing})
-		return
 	}
 	var good []moovCand
 	for _, n := range nodes {
@@ -48,30 +47,58 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 		usable, promised, mono := scoreMoov(m, t.Mdat)
 		good = append(good, moovCand{n: n, m: m, usable: usable, promised: promised, mono: mono})
 	}
-	if len(good) == 0 {
-		t.Moov = nodes[0]
-		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovTruncated, Offset: nodes[0].Offset})
+	// A scored moov wins. A free or skip body is the movie only when no real
+	// moov yields samples. A parsed moov that could not be scored, such as one
+	// whose chunk offsets are 64-bit, is still the movie.
+	if best, ok := pickUsable(good); ok {
+		t.useMoov(best, good)
 		return
 	}
-	best := 0
-	for i := 1; i < len(good); i++ {
-		if preferMoov(good[i], good[best]) {
-			best = i
-		}
+	if best, ok := pickUsable(t.disguisedMovies(r)); ok {
+		t.Moov = best.n
+		t.Movie = best.m
+		t.Kind = identify.KindProgressive
+		return
 	}
-	t.Moov = good[best].n
-	t.Movie = good[best].m
-	if good[best].n.Truncated {
+	if len(good) > 0 {
+		best := good[0]
+		for i := 1; i < len(good); i++ {
+			if preferMoov(good[i], best) {
+				best = good[i]
+			}
+		}
+		t.useMoov(best, good)
+		return
+	}
+	if len(nodes) == 0 {
+		if brand := t.stillImage(); brand != "" {
+			t.ImageBrand = brand
+			return
+		}
+		if report.Has(t.Warnings, report.WarnBoxTooDeep) {
+			return
+		}
+		t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovMissing})
+		return
+	}
+	t.Moov = nodes[0]
+	t.Warnings = append(t.Warnings, report.Warning{Code: report.WarnMoovTruncated, Offset: nodes[0].Offset})
+}
+
+func (t *Tree) useMoov(best moovCand, all []moovCand) {
+	t.Moov = best.n
+	t.Movie = best.m
+	if best.n.Truncated {
 		t.Warnings = append(t.Warnings, report.Warning{
 			Code:   report.WarnMoovTruncated,
-			Offset: good[best].n.Offset,
+			Offset: best.n.Offset,
 		})
 	}
-	if len(good) < 2 {
+	if len(all) < 2 {
 		return
 	}
-	for i, c := range good {
-		if i == best {
+	for _, c := range all {
+		if c.n == best.n {
 			continue
 		}
 		t.Warnings = append(t.Warnings, report.Warning{
@@ -80,6 +107,62 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 			Detail: fmt.Sprintf("dropped moov at %d, samples %d", c.n.Offset, c.promised),
 		})
 	}
+}
+
+func pickUsable(good []moovCand) (moovCand, bool) {
+	if len(good) == 0 {
+		return moovCand{}, false
+	}
+	best := 0
+	for i := 1; i < len(good); i++ {
+		if preferMoov(good[i], good[best]) {
+			best = i
+		}
+	}
+	if good[best].usable < 1 {
+		return moovCand{}, false
+	}
+	return good[best], true
+}
+
+// disguisedMovies is a free or skip box whose body starts with mvhd and
+// contains a trak. It is not considered while a real moov yields samples.
+func (t *Tree) disguisedMovies(r io.ReaderAt) []moovCand {
+	var out []moovCand
+	for _, n := range t.Root {
+		if n == nil || (cc(n.FourCC) != "free" && cc(n.FourCC) != "skip") || !movieShaped(n) {
+			continue
+		}
+		if n.Actual < 8 || n.Actual > maxTypedBox {
+			continue
+		}
+		b, err := boxBytes(r, n)
+		if err != nil {
+			continue
+		}
+		m := readMovie(b, int(n.Offset))
+		if m == nil {
+			continue
+		}
+		usable, promised, mono := scoreMoov(m, t.Mdat)
+		out = append(out, moovCand{n: n, m: m, usable: usable, promised: promised, mono: mono})
+	}
+	return out
+}
+
+func movieShaped(n *Node) bool {
+	if n == nil || len(n.Children) == 0 || n.Children[0] == nil {
+		return false
+	}
+	if n.Children[0].Offset != n.Offset+int64(n.HeaderLen) || cc(n.Children[0].FourCC) != "mvhd" {
+		return false
+	}
+	for _, c := range n.Children {
+		if c != nil && cc(c.FourCC) == "trak" {
+			return true
+		}
+	}
+	return false
 }
 
 type moovCand struct {
@@ -325,6 +408,12 @@ func (t *Tree) noteFree() {
 		}
 		switch cc(node.FourCC) {
 		case "free", "skip":
+			if node == t.Moov {
+				for _, c := range node.Children {
+					walk(c)
+				}
+				return
+			}
 			body := node.Actual - int64(node.HeaderLen)
 			if body > 0 {
 				n += body

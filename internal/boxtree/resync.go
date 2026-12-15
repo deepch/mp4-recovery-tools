@@ -170,6 +170,96 @@ func landingInside(r io.ReaderAt, parent string, pos, end int64, h header) (int6
 	return off, true
 }
 
+// stretchMoov reads moov children that a short size field hides, and clamps
+// a size that runs past the file when the children that exist are complete.
+// A movie cut in the middle stays on the truncated path. mdat is not a child.
+func (t *Tree) stretchMoov(r io.ReaderAt, n *Node, fileEnd int64) {
+	if n == nil || cc(n.FourCC) != "moov" || fileEnd <= n.Offset {
+		return
+	}
+	body := n.Offset + int64(n.HeaderLen)
+	if body >= fileEnd {
+		return
+	}
+	declaredEnd := n.Offset + n.Declared
+	// A declared size that already fits is not shrunk. A gap inside that span
+	// stays on the nested walk, which keeps the child after the gap.
+	fits := declaredEnd <= fileEnd && declaredEnd > n.Offset && n.Err == "" && !n.Truncated
+	if fits && n.Actual == n.Declared && headerMeets(r, declaredEnd, fileEnd) {
+		return
+	}
+	chain := moovChainEnd(r, body, fileEnd)
+	if chain <= body {
+		return
+	}
+	if fits && chain < n.Offset+n.Actual {
+		return
+	}
+	// The file ends inside a child. Leave the truncated walk alone.
+	if declaredEnd > fileEnd && chain < fileEnd && !headerMeets(r, chain, fileEnd) {
+		return
+	}
+	if chain == n.Offset+n.Actual && n.Declared == n.Actual && n.Err == "" && !n.Truncated {
+		return
+	}
+	declared := n.Declared
+	n.Actual = chain - n.Offset
+	n.Declared = n.Actual
+	n.Err = ""
+	n.Truncated = false
+	t.retouchSpan(declared, n.Actual)
+}
+
+// moovChainEnd is the byte after the last complete moov child.
+// A free or skip box counts only when another movie child follows it, so the
+// padding between moov and mdat stays outside the movie.
+func moovChainEnd(r io.ReaderAt, body, fileEnd int64) int64 {
+	pos := body
+	last := body
+	for pos+8 <= fileEnd {
+		h, ok := readHeader(r, pos, fileEnd)
+		if !ok || h.size < int64(h.hdr) || h.size == 0 || pos+h.size > fileEnd {
+			break
+		}
+		if !knownChild("moov", h.four) {
+			break
+		}
+		next := pos + h.size
+		if (cc(h.four) == "free" || cc(h.four) == "skip") && !movieChildFollows(r, next, fileEnd) {
+			break
+		}
+		last = next
+		pos = next
+	}
+	return last
+}
+
+func movieChildFollows(r io.ReaderAt, pos, fileEnd int64) bool {
+	h, ok := readHeader(r, pos, fileEnd)
+	if !ok || h.size < int64(h.hdr) || h.size == 0 || pos+h.size > fileEnd {
+		return false
+	}
+	switch cc(h.four) {
+	case "mvhd", "trak", "mvex", "udta", "iods", "meta":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *Tree) retouchSpan(declared, actual int64) {
+	if len(t.Warnings) == 0 {
+		return
+	}
+	w := &t.Warnings[len(t.Warnings)-1]
+	switch w.Code {
+	case report.WarnBoxSizeWrong:
+		w.Detail = fmt.Sprintf("declared %d, found %d", declared, actual)
+	case report.WarnBadBoxSize:
+		w.Detail = fmt.Sprintf("declared %d, actual %d", declared, actual)
+	}
+}
+
 func (t *Tree) noteResync(offset, gap int64, opt Options) error {
 	if err := t.warn(report.WarnResync, offset, opt); err != nil {
 		return err

@@ -207,7 +207,7 @@ Scenario count: 55.
 
 **Detection.** The search in "Box header" finds an `ftyp` with a plausible size at a non-zero offset. The prefix before that offset does not itself contain another usable `moov`.
 
-**Repair.** Parse the file from the found start. Do not copy the prefix into the output. The report gives the prefix length and the first 16 bytes in hex. If the prefix is recognized (JPEG, HTML, ID3), name it. Then repair whatever the inner scenarios find, on the file without the prefix.
+**Repair.** Parse the file from the found start. Do not copy the prefix into the output. The report gives the prefix length and the first 16 bytes in hex. If the prefix is recognized (JPEG, HTML, ID3), name it. Then repair whatever the inner scenarios find, on the file without the prefix. When the stored AVC or HEVC offsets already name length-prefixed samples in the unsliced file, and they do not in the sliced file, the bytes did not move. Keep the original offsets and do not parse from the found start.
 
 **Success.** `repaired`, when there is something to play inside. Only the prefix is dropped, plus whatever an inner scenario drops. If there is no file after the shift, this is `not-mp4`.
 
@@ -293,6 +293,34 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 
 **Fixture.** Insert a few non-box bytes between `mvhd` and the first `trak` of the faststart golden file, and grow the parent sizes. Expected: both tracks play, and the report names the gap.
 
+### `moov-renamed-free`. The movie type was overwritten
+
+**Priority:** later
+
+**Bytes.** The only `moov` fourcc was overwritten with `free` or `skip`. The body still starts with `mvhd` and contains at least one `trak`. The sample tables still name the media. A second `free` or `skip` earlier in the file may hold another copy of the same movie.
+
+**Detection.** No top-level `moov` yields samples. A top-level `free` or `skip` has `mvhd` as its first child, at the start of the body, and some child is `trak`.
+
+**Repair.** Treat that box as the movie. When several such boxes yield samples, take the one with more usable samples, then the monotonic one, then the later one. When a real `moov` exists and its samples already match, keep the real `moov`. A `free` or `skip` box that happens to contain an `mvhd` is not the movie in that case.
+
+**Success.** `repaired`. The sample bytes match the movie that was renamed. A file that still has a real `moov` whose samples match does not switch to the `free` copy.
+
+**Fixture.** On the faststart seed, overwrite the `moov` fourcc with `free`. Expected: the same sample bytes. Second fixture: insert a `free` copy of `moov` after `ftyp` and add 3000 to the chunk offsets inside that copy only. Expected: the real `moov` is kept and the sample bytes do not move.
+
+### `moov-size-short`. The movie size hides its children
+
+**Priority:** later
+
+**Bytes.** The `moov` size field is positive and fits in the file, but it ends inside the movie, so a later `trak` is past the declared end. The children after that point are intact. A second form writes a size past the end of the file while the children that exist are complete.
+
+**Detection.** Known `moov` children follow the header: `mvhd`, `trak`, `mvex`, `udta`, `iods`, `meta`, `pssh`, and a `free` or `skip` only when another of those movie children follows it. `mdat` is not a child. The chain stops at the next real top-level header or at the end of the file. A movie cut in the middle, where the next child does not fit and the chain does not land on a header, stays `moov-truncated`.
+
+**Repair.** Read the children out to that chain. A short declared size must not hide them. A size that runs past the end of the file is clamped to the bytes that exist, and those children are still read. A declared size above 5242880 is not damage by itself. Do not treat an honest `moov` whose declared end already meets the next header as short, and do not swallow the `free` box between that `moov` and `mdat`.
+
+**Success.** `repaired`, same samples, when the children that were hidden are complete. A movie cut in the middle keeps the tracks whose tables were read whole.
+
+**Fixture.** On the faststart seed, set the `moov` size to 20. Expected: both tracks keep their sample bytes. Second fixture: set the `moov` size to `0x00FF0000`. Expected: the same sample bytes, and the read stops at the bytes that exist.
+
 ## mdat
 
 ### `mdat-missing`. No media bytes
@@ -322,6 +350,20 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 **Success.** `repaired`, when at least one complete sample remains. The report gives the cut time on the movie time scale and how many video and audio samples were removed. No complete sample means `refused`.
 
 **Fixture.** `avc-aac-faststart.mp4`: leave the `mdat` size unchanged and cut the file at half of the `mdat` payload. Expected: both tracks are shorter than the golden file, sample boundaries match the index, and the last incomplete sample is absent.
+
+### `mdat-hole`. A span inside the media is zero
+
+**Priority:** later
+
+**Bytes.** `moov` and `mdat` are present. A run of bytes inside `mdat` is zero, so the samples that land there no longer have a plausible length prefix. Samples before that run and samples after it are intact. This is not `mdat-truncated`: the file was not cut, and the later samples still lie inside `mdat`. The `mdat` type itself may also be zero while its size still ends on the next header or on EOF.
+
+**Detection.** For AVC or HEVC, a sample matches when it lies inside `mdat`, its first big-endian length is at least 1 and at most the sample size minus 4, and the forbidden bit is clear. Some samples of the track match and some do not. A top-level box whose type bytes are zero, whose size is at least 8, and whose end is EOF or a known header, is still `mdat`.
+
+**Repair.** Drop only the samples whose length prefixes do not match. Keep the samples on either side. Do not drop the track when every sample fails that check. Do not invent a parameter set or a picture for the dropped samples. A zeroed `mdat` type is read as media so the samples on either side can be reached.
+
+**Success.** `repaired`. The output decodes. The zeroed samples are absent and the other sample bytes are unchanged.
+
+**Fixture.** On the faststart seed, zero one video sample in the middle of `mdat`. Expected: that sample is gone, the other video samples match, and the audio samples match.
 
 ### `mdat-no-index`. Media present, tables absent
 
@@ -371,7 +413,7 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 
 **Priority:** later
 
-**Bytes.** A top-level box before the media declares a size that runs past the next real header. The next header is one of `ftyp`, `free`, `skip`, `wide`, `mdat`, `moov`, `moof`, `mfra`, or `sidx`. The overlap is the declared end minus that header. The sample tables were written as if those extra bytes were real, so every `stco`, `co64`, and absolute fragment data offset at or after the overlapped box is too large by the overlap. A `free` or `skip` box that happens to contain an `mvhd` is not the movie. The `moov` box is.
+**Bytes.** A top-level box before the media declares a size that runs past the next real header. The next header is one of `ftyp`, `free`, `skip`, `wide`, `mdat`, `moov`, `moof`, `mfra`, or `sidx`. The overlap is the declared end minus that header. The sample tables were written as if those extra bytes were real, so every `stco`, `co64`, and absolute fragment data offset at or after the overlapped box is too large by the overlap. A `free` or `skip` box that happens to contain an `mvhd` is not the movie when a `moov` yields samples. The `moov` box is. See `moov-renamed-free` when the type itself was overwritten.
 
 **Detection.** The overlap is that distance. A declared size above 5242880 is not damage by itself. Do not scan `mdat` or sample bytes for a four-character code, and do not search the file for some other delta. Candidate shifts are the overlaps that begin before the first media byte, each overlap and their sum.
 
@@ -473,6 +515,20 @@ Shared rule for this group. A table that does not fit in its box (the entry coun
 **Success.** `repaired`. The report says which delta was applied, or how many tail chunks were dropped. Video and audio of a golden file damaged only by a constant shift come back whole.
 
 **Fixture.** In `avc-aac-faststart.mp4`, add `0x200` to every video and audio `stco` entry. Second: subtract the `moov` size (the index was moved to the front, and the offsets still assume `mdat` at the start). Third: replace the first video entry with `0`.
+
+### `stco-nearby-shift`. Chunk offsets share one nearby delta
+
+**Priority:** later
+
+**Bytes.** `stco` or `co64` is intact as a table, and every chunk start is the same small distance from the real sample. The distance is a few dozen bytes, from a removed `ftyp`, an inserted gap, or a second `ftyp`. There is no overlapping box to explain it. Offsets that already name the samples are not this scenario.
+
+**Detection.** The stored AVC or HEVC offsets fail the length-prefix check from `box-overlaps-mdat`. One integer delta, shared by the first few chunk starts, makes those chunks consistent. The search looks no farther than 4096 bytes from the stored offset. It does not scan `mdat` for a four-character code.
+
+**Repair.** Apply that delta to the chunk offsets only when it is the single delta that makes those chunks consistent. Leave offsets that already match where they are. Do not guess a shift larger than 4096. An overlap shift, when one was applied, is left as it is. When a prefix search would move the read off a movie whose stored offsets already match, keep those offsets. See `ftyp-shifted`.
+
+**Success.** `repaired`. A file whose offsets already match keeps its sample bytes. A shared delta inside the window restores them. A larger delta does not.
+
+**Fixture.** On the faststart seed, add 32, subtract 8, and add 4096 to every chunk offset, as three files. Expected: the original sample bytes. A fourth file adds 4097 and must not be restored by guessing. A fifth file is the same seed with the whole `ftyp` box overwritten by zeros in place. Expected: the sample bytes do not move.
 
 ### `co64-bad`. Offsets do not fit in 32 bits
 

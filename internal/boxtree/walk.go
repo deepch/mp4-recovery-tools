@@ -165,6 +165,14 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, parent string, o
 		} else {
 			h, ok = readHeader(r, pos, end)
 		}
+		// A zeroed type whose size lands on the next header is still media.
+		// The search starts only on an aligned failure, not inside a sample.
+		if top && !ok && gap < 0 {
+			if alt, yes := zeroTypeMedia(r, pos, end); yes {
+				h = alt
+				ok = true
+			}
+		}
 		clip := int64(-1)
 		if recover {
 			if gap >= 0 {
@@ -318,6 +326,9 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, parent string, o
 		}
 		if n.Actual < int64(n.HeaderLen) {
 			n.Actual = int64(n.HeaderLen)
+		}
+		if top && cc(n.FourCC) == "moov" {
+			t.stretchMoov(r, n, end)
 		}
 		if cc(h.four) == "uuid" && n.Actual >= int64(n.HeaderLen)+16 {
 			var id [16]byte
@@ -565,6 +576,30 @@ func (a atOffset) ReadAt(p []byte, off int64) (int, error) {
 	return a.r.ReadAt(p, at)
 }
 
+// zeroTypeMedia is a top-level box whose type bytes are zero and whose size
+// ends on EOF or on a known header. The payload is media.
+func zeroTypeMedia(r io.ReaderAt, pos, end int64) (header, bool) {
+	if pos < 0 || pos+8 > end {
+		return header{}, false
+	}
+	var b [8]byte
+	if _, err := r.ReadAt(b[:], pos); err != nil {
+		return header{}, false
+	}
+	if b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+		return header{}, false
+	}
+	sz := int64(binary.BigEndian.Uint32(b[:4]))
+	if sz < 8 || pos+sz > end {
+		return header{}, false
+	}
+	next := pos + sz
+	if next != end && !knownAt(r, next, end) {
+		return header{}, false
+	}
+	return header{four: four("mdat"), size: sz, hdr: 8}, true
+}
+
 func readHeader(r io.ReaderAt, off, end int64) (header, bool) {
 	if off < 0 || off+8 > end {
 		return header{}, false
@@ -769,6 +804,11 @@ func knownAt(r io.ReaderAt, off, end int64) bool {
 // An unknown type counts when it meets that boundary. A known type counts on
 // its own: the size field is then someone else's problem.
 func headerMeets(r io.ReaderAt, off, end int64) bool {
+	// A zeroed type whose size lands on the next header is still a box.
+	// An honest neighbor must not swallow it.
+	if _, ok := zeroTypeMedia(r, off, end); ok {
+		return true
+	}
 	h, ok := readHeader(r, off, end)
 	if !ok {
 		return false
