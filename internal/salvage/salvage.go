@@ -15,6 +15,7 @@ import (
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/codec/h265parser"
+	"github.com/deepch/vdk/format/mp4"
 	"github.com/deepch/vdk/format/mp4/mp4io"
 )
 
@@ -439,13 +440,17 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 	dropped := 0
 	var clock int64
 	for _, loc := range locs {
-		if !inside(c.tree, loc.off, int64(loc.size), c.size) || loc.size == 0 {
+		if loc.size == 0 {
 			dropped++
 			continue
 		}
-		buf := make([]byte, loc.size)
-		n, err := c.r.ReadAt(buf, loc.off)
-		if err != nil || n != len(buf) {
+		limit, ok := clipLimit(c.tree, loc.off, c.size)
+		if !ok {
+			dropped++
+			continue
+		}
+		buf, full := readSample(c.r, loc.off, loc.size, limit)
+		if !full {
 			dropped++
 			continue
 		}
@@ -480,6 +485,9 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 
 func (c *collector) place(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
 	if stscAgrees(entries, len(chunks), len(sizes)) {
+		if locs, ok := rangesFromTable(chunks, entries, sizes); ok {
+			return locs, len(locs) != len(sizes)
+		}
 		return locate(chunks, entries, sizes)
 	}
 	if locs, ok := c.packSizes(chunks, sizes); ok {
@@ -683,12 +691,14 @@ func (c *collector) repairCtts(st *mp4io.CompositionOffset, n int) ([]int64, boo
 	fixed := st.Version == 0 && high
 	var out []int64
 	for _, e := range st.Entries {
+		off := int64(e.Offset)
+		if st.Version == 1 && e.OffsetS != 0 {
+			off = int64(e.OffsetS)
+		} else if fixed {
+			off = int64(int32(e.Offset))
+		}
 		for i := uint32(0); i < e.Count && len(out) < n; i++ {
-			if fixed {
-				out = append(out, int64(int32(e.Offset)))
-				continue
-			}
-			out = append(out, int64(e.Offset))
+			out = append(out, off)
 		}
 	}
 	if len(out) != n {
@@ -1108,15 +1118,64 @@ func (c *collector) chunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int64, 
 	if err != nil || len(b) < 16 {
 		return nil, false
 	}
-	count := binary.BigEndian.Uint32(b[12:16])
-	if 16+int(count)*8 > len(b) || count > 10_000_000 {
+	var co mp4io.ChunkOffset64
+	if _, err := co.Unmarshal(b, int(node.Offset)); err != nil || len(co.Entries) > 10_000_000 {
 		return nil, false
 	}
-	out := make([]int64, count)
-	for i := range out {
-		out[i] = int64(binary.BigEndian.Uint64(b[16+8*i:]))
+	out := make([]int64, len(co.Entries))
+	for i, v := range co.Entries {
+		out[i] = int64(v)
 	}
 	return out, true
+}
+
+func rangesFromTable(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {
+	if len(entries) == 0 || len(chunks) == 0 || entries[0].FirstChunk != 1 {
+		return nil, false
+	}
+	for _, e := range entries {
+		if e.FirstChunk < 1 {
+			return nil, false
+		}
+	}
+	got, err := mp4.SamplesFromTable(
+		&mp4io.SampleToChunk{Entries: entries},
+		&mp4io.SampleSize{Entries: sizes},
+		chunks,
+	)
+	if err != nil {
+		return nil, false
+	}
+	out := make([]located, len(got))
+	for i, s := range got {
+		out[i] = located{off: s.Offset, size: s.Size, index: i}
+	}
+	return out, true
+}
+
+func readSample(r io.ReaderAt, off int64, size uint32, mdatEnd int64) ([]byte, bool) {
+	data, short, err := mp4.ReadClipped(r, mp4.Sample{Offset: off, Size: size}, mdatEnd)
+	if err != nil || short || uint32(len(data)) != size {
+		return data, false
+	}
+	return data, true
+}
+
+func clipLimit(tree *boxtree.Tree, start, fileSize int64) (int64, bool) {
+	if tree == nil || start < 0 || start >= fileSize {
+		return 0, false
+	}
+	for _, m := range tree.Mdat {
+		p0 := m.Offset + int64(m.HeaderLen)
+		p1 := m.Offset + m.Actual
+		if p1 > fileSize {
+			p1 = fileSize
+		}
+		if start >= p0 && start < p1 {
+			return p1, true
+		}
+	}
+	return 0, false
 }
 
 func inside(tree *boxtree.Tree, start, size, fileSize int64) bool {
