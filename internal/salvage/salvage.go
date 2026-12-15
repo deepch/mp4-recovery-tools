@@ -245,7 +245,10 @@ func (c *collector) fromMovie() {
 			c.removed(info.kind)
 			continue
 		}
-		c.noteEdit(tr, node, info.kind)
+		if c.noteEdit(tr, node, info.kind) {
+			c.removed(info.kind)
+			continue
+		}
 		c.out.Tracks = append(c.out.Tracks, Track{
 			Kind:       info.kind,
 			Codec:      info.codec,
@@ -963,56 +966,75 @@ func trackNote(tr *mp4io.Track) string {
 	return fmt.Sprintf("removed %d %s", id, kind)
 }
 
-func (c *collector) noteEdit(tr *mp4io.Track, node *boxtree.Node, kind string) {
-	edits := elstEdits(c.trakBytes(node))
-	if len(edits) == 0 {
-		return
-	}
-	media := mediaTicks(tr)
-	// A short audio priming skip is a normal edit. The samples stay.
-	if kind == "audio" && edits[0].at > 0 && edits[0].at <= 2112 {
-		return
-	}
-	for _, e := range edits {
-		if e.at >= 0 && media > 0 && e.at >= media {
-			c.warn(report.WarnEditList, "edit list removed")
-			return
-		}
-	}
+// parsedEdits is one elst box. present is false when the track has no elst.
+type parsedEdits struct {
+	present bool
+	version uint8
+	edits   []mp4io.Edit
 }
 
-type editAt struct {
-	at int64
+func readEditList(raw []byte) (parsedEdits, error) {
+	box := elstBox(raw)
+	if box == nil {
+		return parsedEdits{}, nil
+	}
+	version, edits, err := mp4io.ParseEditList(box)
+	if err != nil {
+		return parsedEdits{present: true, version: version}, err
+	}
+	return parsedEdits{present: true, version: version, edits: edits}, nil
 }
 
-func elstEdits(raw []byte) []editAt {
-	off, sz, ok := findFourCC(raw, "elst")
-	if !ok || off+sz > len(raw) || sz < 16 {
-		return nil
-	}
-	body := raw[off+8 : off+sz]
-	if len(body) < 8 {
-		return nil
-	}
-	n := int(binary.BigEndian.Uint32(body[4:8]))
-	var out []editAt
-	p := 8
-	for i := 0; i < n; i++ {
-		if body[0] == 0 {
-			if p+12 > len(body) {
-				break
-			}
-			out = append(out, editAt{at: int64(int32(binary.BigEndian.Uint32(body[p+4:])))})
-			p += 12
+// elstBox returns the elst bytes inside raw, including the size and type.
+// A whole box wins. When the only match is shorter than its declared size,
+// those bytes are returned so the parser can report the missing fields.
+func elstBox(raw []byte) []byte {
+	var short []byte
+	for i := 0; i+8 <= len(raw); i++ {
+		if string(raw[i+4:i+8]) != "elst" {
 			continue
 		}
-		if p+20 > len(body) {
-			break
+		sz := int(binary.BigEndian.Uint32(raw[i:]))
+		if sz >= 8 && i+sz <= len(raw) {
+			return raw[i : i+sz]
 		}
-		out = append(out, editAt{at: int64(binary.BigEndian.Uint64(body[p+8:]))})
-		p += 20
+		// A declared size past the buffer is a short box. A size below
+		// 8 is not a box. Keep scanning for a whole elst after either.
+		if short == nil && sz > len(raw)-i {
+			short = raw[i:]
+		}
 	}
-	return out
+	return short
+}
+
+// noteEdit reports whether the track is dropped.
+// An empty edit list drops the track.
+// A media time of -1 is a dwell and drops no media by itself.
+// A media rate other than 1 is ignored, so the sample timeline stays.
+// An edit that starts past the end of the media removes the list.
+// Those samples stay. elst-bad keeps them.
+func (c *collector) noteEdit(tr *mp4io.Track, node *boxtree.Node, kind string) bool {
+	list, err := readEditList(c.trakBytes(node))
+	if err != nil || !list.present {
+		return false
+	}
+	if len(list.edits) == 0 {
+		return true
+	}
+	// A short audio priming skip is a normal edit. The samples stay.
+	first := list.edits[0]
+	if kind == "audio" && first.MediaTime > 0 && first.MediaTime <= 2112 {
+		return false
+	}
+	media := mediaTicks(tr)
+	for _, e := range list.edits {
+		pastEnd := e.MediaTime >= 0 && media > 0 && e.MediaTime >= media
+		if pastEnd {
+			c.warn(report.WarnEditList, "edit list removed")
+			return false
+		}
+	}
+	return false
 }
 
 func mediaTicks(tr *mp4io.Track) int64 {
@@ -1025,19 +1047,6 @@ func mediaTicks(tr *mp4io.Track) int64 {
 		n += int64(e.Count) * int64(e.Duration)
 	}
 	return n
-}
-
-func findFourCC(b []byte, typ string) (int, int, bool) {
-	for i := 0; i+8 <= len(b); i++ {
-		if string(b[i+4:i+8]) != typ {
-			continue
-		}
-		sz := int(binary.BigEndian.Uint32(b[i:]))
-		if sz >= 8 && i+sz <= len(b) {
-			return i, sz, true
-		}
-	}
-	return 0, 0, false
 }
 
 func nalUnits(b []byte) [][]byte {
