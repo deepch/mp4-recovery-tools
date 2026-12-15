@@ -107,6 +107,15 @@ Success:
 
 `filename` is the upload name, not the download name.
 
+When the job has succeeded, `boxes` lists the input container in tree order. Each item has `type`, `offset`, `size`, and `depth`. A top-level box has `depth` 0. The field is omitted while the job is queued, running, or failed. The repair does not read this list.
+
+```json
+"boxes": [
+  {"type": "ftyp", "offset": 0, "size": 32, "depth": 0},
+  {"type": "moov", "offset": 32, "size": 1769, "depth": 0}
+]
+```
+
 Failure leaves `report` null, sets `error`, and keeps any warnings gathered before the refusal:
 
 ```json
