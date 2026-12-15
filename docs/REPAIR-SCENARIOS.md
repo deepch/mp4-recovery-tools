@@ -367,6 +367,20 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 
 **Fixture.** On `avc-aac-moov-last.mp4`, write 16 into the `mdat` size. `moov` stays where it was.
 
+### `box-overlaps-mdat`. A box size runs into the media
+
+**Priority:** later
+
+**Bytes.** A top-level box before the media declares a size that runs past the next real header. The next header is one of `ftyp`, `free`, `skip`, `wide`, `mdat`, `moov`, `moof`, `mfra`, or `sidx`. The overlap is the declared end minus that header. The sample tables were written as if those extra bytes were real, so every `stco`, `co64`, and absolute fragment data offset at or after the overlapped box is too large by the overlap. A `free` or `skip` box that happens to contain an `mvhd` is not the movie. The `moov` box is.
+
+**Detection.** The overlap is that distance. A declared size above 5242880 is not damage by itself. Do not scan `mdat` or sample bytes for a four-character code, and do not search the file for some other delta. Candidate shifts are the overlaps that begin before the first media byte, each overlap and their sum.
+
+**Repair.** For AVC or HEVC, a sample offset is consistent when the sample lies inside `mdat` and the first big-endian length is at least 1 and at most the sample size minus 4, with the forbidden bit clear. Check the first sample of the first few chunks. If the offsets already in the file are consistent, keep them. If they are not, and one candidate makes those samples consistent, subtract that shift from every sample file offset at or after the overlapped box and copy those bytes. When there is no AVC or HEVC length to check, apply one candidate only when every shifted sample of every kept track lies inside an `mdat` and the unshifted samples do not. The written file still starts with `ftyp`, puts `moov` last, and does not give the last sample a duration of 0.
+
+**Success.** `repaired`. The kept sample bytes are the bytes the tables named before the offsets were inflated.
+
+**Fixture.** On the faststart seed, add N to the `free` box that sits against `mdat` and add the same N to every `stco` or `co64`. N is 75 and also another value. Repair copies the original sample bytes. The same overlap with the original offsets left in place does not move those bytes.
+
 ### `stbl-broken-size`. A sample table size misses the next table
 
 **Priority:** later

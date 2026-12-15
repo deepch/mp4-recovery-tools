@@ -77,10 +77,12 @@ func Collect(r io.ReaderAt, size int64, tree *boxtree.Tree) Media {
 }
 
 type collector struct {
-	r    io.ReaderAt
-	size int64
-	tree *boxtree.Tree
-	out  Media
+	r         io.ReaderAt
+	size      int64
+	tree      *boxtree.Tree
+	out       Media
+	shift     int64
+	shiftFrom int64
 }
 
 func (c *collector) warn(code string, detail string) {
@@ -100,6 +102,7 @@ func (c *collector) collect() {
 		c.out.EncryptedOnly = true
 		return
 	}
+	c.prepareShift()
 	if c.tree.Movie != nil && !c.tablesEmpty() && c.parsedFrags() == 0 {
 		c.fromMovie()
 		return
@@ -581,7 +584,7 @@ func (c *collector) chunkBounds(chunks []int64) []int64 {
 				continue
 			}
 			for _, off := range st.ChunkOffset.Entries {
-				bounds = append(bounds, int64(off))
+				bounds = append(bounds, c.moved(int64(off)))
 			}
 		}
 	}
@@ -1308,6 +1311,17 @@ func (c *collector) sizes(st *mp4io.SampleTable, trak *boxtree.Node) ([]uint32, 
 }
 
 func (c *collector) chunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int64, bool) {
+	out, ok := c.rawChunks(st, trak)
+	if !ok {
+		return nil, false
+	}
+	for i, off := range out {
+		out[i] = c.moved(off)
+	}
+	return out, true
+}
+
+func (c *collector) rawChunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int64, bool) {
 	if st.ChunkOffset != nil && len(st.ChunkOffset.Entries) > 0 {
 		out := make([]int64, len(st.ChunkOffset.Entries))
 		for i, v := range st.ChunkOffset.Entries {
@@ -1332,6 +1346,13 @@ func (c *collector) chunks(st *mp4io.SampleTable, trak *boxtree.Node) ([]int64, 
 		out[i] = int64(v)
 	}
 	return out, true
+}
+
+func (c *collector) moved(off int64) int64 {
+	if c == nil || c.shift <= 0 || off < c.shiftFrom || off < c.shift {
+		return off
+	}
+	return off - c.shift
 }
 
 func rangesFromTable(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) ([]located, bool) {

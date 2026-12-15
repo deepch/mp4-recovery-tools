@@ -62,6 +62,17 @@ type Tree struct {
 	ImageBrand    string
 	TailTruncated bool
 	UUIDs         [][]byte
+	// Overlaps are top-level boxes whose declared end runs past the next
+	// real header. Amount is that declared end minus the header.
+	Overlaps []Overlap
+}
+
+// Overlap is one top-level box whose declared size covers the next header.
+// Offset is the box. Next is the header it runs into. Amount is the overlap.
+type Overlap struct {
+	Offset int64
+	Next   int64
+	Amount int64
 }
 
 // Walk reads headers from r. Top-level headers come from mp4io.ScanBoxes.
@@ -676,6 +687,17 @@ func (t *Tree) correctSize(r io.ReaderAt, n *Node, h header, pos, end int64) err
 		return nil
 	}
 	n.Actual = cand - pos
+	// A declared end past the next real header is an overlap. The shift is
+	// that distance. Sample bytes are not scanned for a four-character code.
+	if cand < next {
+		if typ, ok := headerTypeAt(r, cand, end); ok && overlapType(typ) {
+			t.Overlaps = append(t.Overlaps, Overlap{
+				Offset: pos,
+				Next:   cand,
+				Amount: next - cand,
+			})
+		}
+	}
 	t.Warnings = append(t.Warnings, report.Warning{
 		Code:   report.WarnBoxSizeWrong,
 		Offset: pos,
@@ -715,6 +737,23 @@ func findPlausible(r io.ReaderAt, from, end int64) int64 {
 	return scanHeaders(r, from, end, func(off int64, h header) bool {
 		return plausibleHeader(r, off, end, h)
 	})
+}
+
+func headerTypeAt(r io.ReaderAt, off, end int64) (string, bool) {
+	h, ok := readHeader(r, off, end)
+	if !ok {
+		return "", false
+	}
+	return cc(h.four), true
+}
+
+func overlapType(typ string) bool {
+	switch typ {
+	case "ftyp", "free", "skip", "wide", "mdat", "moov", "moof", "mfra", "sidx":
+		return true
+	default:
+		return false
+	}
 }
 
 func knownAt(r io.ReaderAt, off, end int64) bool {

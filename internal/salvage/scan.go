@@ -355,7 +355,7 @@ func (c *collector) fragRuns(moof []byte, moofOffset int64) []fragRun {
 	haveEnd := false
 	var runs []fragRun
 	for _, raw := range childBoxes(moof, "traf") {
-		traf := isoTraf(raw)
+		traf := c.shiftFragBase(isoTraf(raw))
 		trex := trexFor(c.tree.Movie, tfhdTrackID(traf))
 		offset := moofOffset
 		if !tfhdOwnBase(traf) && haveEnd {
