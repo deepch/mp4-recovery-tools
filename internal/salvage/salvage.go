@@ -104,28 +104,32 @@ func (c *collector) collect() {
 		return
 	}
 	c.prepareShift()
-	if c.tree.Movie != nil && !c.tablesEmpty() && c.parsedFrags() == 0 {
+	switch {
+	case c.tree.Movie != nil && !c.tablesEmpty() && c.parsedFrags() == 0:
 		c.fromMovie()
-		return
-	}
-	if c.tree.Movie != nil && c.parsedFrags() > 0 && c.tablesEmpty() {
+	case c.tree.Movie != nil && c.parsedFrags() > 0 && c.tablesEmpty():
 		c.fromMovieHeaders()
 		c.fromFragments()
 		c.dropEmpty()
 		if len(c.out.Tracks) == 0 && c.out.Refusal == "" {
 			c.out.Refusal = "the file has only a fragment header, no media"
 		}
+	case c.tree.Movie != nil:
+		c.fromMovie()
+	}
+	if c.playable() || c.out.EncryptedOnly {
 		return
 	}
-	if c.tree.Movie != nil {
-		c.fromMovie()
-		if len(c.out.Tracks) > 0 {
-			return
+	c.scanElementary()
+}
+
+func (c *collector) playable() bool {
+	for _, tr := range c.out.Tracks {
+		if len(tr.Samples) > 0 {
+			return true
 		}
 	}
-	if c.tree.Movie == nil {
-		c.scanElementary()
-	}
+	return false
 }
 
 func (c *collector) hasPSSH() bool {
