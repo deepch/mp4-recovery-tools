@@ -37,7 +37,7 @@ func (t *Tree) chooseMoov(r io.ReaderAt) {
 		if !complete(n) && !n.Truncated {
 			continue
 		}
-		b, err := readSpan(r, n.Offset, n.Actual)
+		b, err := boxBytes(r, n)
 		if err != nil {
 			continue
 		}

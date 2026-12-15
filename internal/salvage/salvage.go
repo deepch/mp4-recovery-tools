@@ -433,8 +433,8 @@ func (c *collector) tableSamples(tr *mp4io.Track, node *boxtree.Node, info entry
 			c.warn(report.WarnSampleOutOfRange, info.fourcc)
 		}
 	}
-	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)))
-	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes))
+	durs := c.repairStts(info, expandStts(st.TimeToSample, len(sizes)), len(sizes))
+	ctts, writeCtts, cttsFixed := c.repairCtts(st.CompositionOffset, len(sizes), mediaDuration(info, durs, len(sizes)))
 	useNAL := !info.hasSync
 	syncMap := map[int]bool{}
 	if info.hasSync {
@@ -685,7 +685,7 @@ func vclNAL(nal []byte, fourcc string) bool {
 	return t >= 1 && t <= 5
 }
 
-func (c *collector) repairCtts(st *mp4io.CompositionOffset, n int) ([]int64, bool, bool) {
+func (c *collector) repairCtts(st *mp4io.CompositionOffset, n int, media int64) ([]int64, bool, bool) {
 	if st == nil || n == 0 {
 		return nil, false, false
 	}
@@ -721,7 +721,26 @@ func (c *collector) repairCtts(st *mp4io.CompositionOffset, n int) ([]int64, boo
 	if fixed {
 		c.warn(report.WarnCttsBad, "version 1")
 	}
+	past := false
+	if media > 0 {
+		for i, off := range out {
+			if abs64(off) > media {
+				out[i] = 0
+				past = true
+			}
+		}
+	}
+	if past {
+		c.warn(report.WarnCttsBad, "samples follow decode order")
+	}
 	return out, true, fixed
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func normalizeSync(entries []uint32, n int) (map[int]bool, bool) {
@@ -827,29 +846,196 @@ func locate(chunks []int64, entries []mp4io.SampleToChunkEntry, sizes []uint32) 
 // A lone zero on the last sample is not damage. Every video duration
 // being zero is: restore the frame length from the parameter sets, or
 // leave zeros so the rebuild step uses 3000 ticks at timescale 90000.
-func (c *collector) repairStts(info entryInfo, durs []uint32) []uint32 {
-	if info.kind != "video" || len(durs) < 2 {
+// One huge duration is replaced with the median of the other positive
+// durations. A table shorter than the sample count keeps those samples
+// and fills the missing tail with that median.
+func (c *collector) repairStts(info entryInfo, durs []uint32, n int) []uint32 {
+	if n < 2 || len(durs) == 0 {
 		return durs
 	}
-	var old uint64
+	durs = append([]uint32(nil), durs...)
+	if info.kind == "video" && allZero(durs) {
+		for len(durs) < n {
+			durs = append(durs, 0)
+		}
+		neu := frameTicks(info)
+		var sum uint64
+		if neu > 0 {
+			for i := range durs {
+				durs[i] = neu
+				sum += uint64(neu)
+			}
+		} else {
+			sum = uint64(len(durs)) * 3000
+		}
+		c.warn(report.WarnSttsBad, fmt.Sprintf("old sum %d, new sum %d", 0, sum))
+		return durs
+	}
+	if len(durs) == n && loneLastZero(durs) {
+		return durs
+	}
+	old := sumU32(durs)
+	changed := false
+	fallback := durationFallback(info)
+	huge := hugePositions(durs, fallback)
+	if len(huge) > 0 {
+		skip := map[int]bool{}
+		for _, i := range huge {
+			skip[i] = true
+		}
+		repl := positiveMedian(durs, skip)
+		if repl == 0 {
+			repl = fallback
+		}
+		if repl > 0 {
+			for _, i := range huge {
+				durs[i] = repl
+			}
+			changed = true
+		}
+	}
+	if len(durs) < n {
+		fill := positiveMedian(durs, nil)
+		if fill == 0 {
+			fill = fallback
+		}
+		if fill > 0 {
+			for len(durs) < n {
+				durs = append(durs, fill)
+			}
+			changed = true
+		}
+	}
+	if changed {
+		c.warn(report.WarnSttsBad, fmt.Sprintf("old sum %d, new sum %d", old, sumU32(durs)))
+	}
+	return durs
+}
+
+func allZero(durs []uint32) bool {
 	for _, d := range durs {
 		if d != 0 {
-			return durs
+			return false
 		}
-		old += uint64(d)
 	}
-	neu := frameTicks(info)
+	return len(durs) > 0
+}
+
+func loneLastZero(durs []uint32) bool {
+	if len(durs) < 2 || durs[len(durs)-1] != 0 {
+		return false
+	}
+	for _, d := range durs[:len(durs)-1] {
+		if d == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sumU32(durs []uint32) uint64 {
+	var n uint64
+	for _, d := range durs {
+		n += uint64(d)
+	}
+	return n
+}
+
+// hugePositions marks a positive duration that is larger than the sum of the
+// other positive durations and larger than eight times their median.
+// With no other positive duration, it marks one absurd value, above 64 times
+// the fallback. Zeros are not huge. The check uses the original values.
+func hugePositions(durs []uint32, fallback uint32) []int {
+	var idx []int
 	var sum uint64
-	if neu > 0 {
-		for i := range durs {
-			durs[i] = neu
-			sum += uint64(neu)
+	for i, d := range durs {
+		if d == 0 {
+			continue
 		}
-	} else {
-		sum = uint64(len(durs)) * 3000
+		idx = append(idx, i)
+		sum += uint64(d)
 	}
-	c.warn(report.WarnSttsBad, fmt.Sprintf("old sum %d, new sum %d", old, sum))
-	return durs
+	if len(idx) == 0 {
+		return nil
+	}
+	if len(idx) == 1 {
+		if fallback == 0 || uint64(durs[idx[0]]) <= 64*uint64(fallback) {
+			return nil
+		}
+		return idx
+	}
+	var huge []int
+	for _, i := range idx {
+		others := sum - uint64(durs[i])
+		med := medianExcept(durs, idx, i)
+		if med > 0 && uint64(durs[i]) > others && uint64(durs[i]) > 8*uint64(med) {
+			huge = append(huge, i)
+		}
+	}
+	return huge
+}
+
+func medianExcept(durs []uint32, idx []int, skip int) uint32 {
+	var v []uint32
+	for _, i := range idx {
+		if i == skip {
+			continue
+		}
+		v = append(v, durs[i])
+	}
+	return medianU32(v)
+}
+
+func positiveMedian(durs []uint32, skip map[int]bool) uint32 {
+	var v []uint32
+	for i, d := range durs {
+		if d == 0 || skip[i] {
+			continue
+		}
+		v = append(v, d)
+	}
+	return medianU32(v)
+}
+
+func medianU32(v []uint32) uint32 {
+	if len(v) == 0 {
+		return 0
+	}
+	s := append([]uint32(nil), v...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	return s[len(s)/2]
+}
+
+// durationFallback is the frame length from the parameter sets.
+// Video with no frame length uses 3000 ticks, which the rebuild step
+// places at timescale 90000. It is not used for an all-zero video table.
+func durationFallback(info entryInfo) uint32 {
+	if t := frameTicks(info); t > 0 {
+		return t
+	}
+	if info.kind == "video" {
+		return 3000
+	}
+	if info.frameTicks > 0 && info.frameTicks <= int64(^uint32(0)) {
+		return uint32(info.frameTicks)
+	}
+	return 0
+}
+
+// mediaDuration is the sum of repaired durations. A zero sum, which is what
+// an all-zero video table leaves behind, uses the fallback step so a small
+// composition offset is not cleared.
+func mediaDuration(info entryInfo, durs []uint32, n int) int64 {
+	var sum int64
+	for _, d := range durs {
+		sum += int64(d)
+	}
+	if sum == 0 && n > 0 {
+		if step := int64(durationFallback(info)); step > 0 {
+			sum = step * int64(n)
+		}
+	}
+	return sum
 }
 
 func frameTicks(info entryInfo) uint32 {

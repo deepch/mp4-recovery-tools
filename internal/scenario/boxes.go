@@ -632,6 +632,107 @@ func setTopSize(b []byte, typ string, size uint32) ([]byte, error) {
 	return out, nil
 }
 
+func gapBeforeVideoTrak(b, extra []byte) ([]byte, int, error) {
+	src := append([]byte{}, b...)
+	trak, ok := videoTrak(src)
+	if !ok {
+		return nil, 0, errMissing("trak")
+	}
+	type chunkBox struct {
+		off  int
+		co64 bool
+		n    int
+	}
+	var chunks []chunkBox
+	for _, h := range scanBoxes(src) {
+		if (h.typ != "stco" && h.typ != "co64") || h.size < 16 {
+			continue
+		}
+		chunks = append(chunks, chunkBox{
+			off: h.off, co64: h.typ == "co64", n: int(binary.BigEndian.Uint32(src[h.off+12:])),
+		})
+	}
+	if len(chunks) == 0 {
+		return nil, 0, errMissing("stco")
+	}
+	// insertGap shifts chunk offsets only when it can still see stco after the
+	// splice. A gap inside moov hides those tables from that scan, so the
+	// positions are recorded first and adjusted here.
+	out := insertGap(src, trak.off, extra)
+	delta := len(extra)
+	for _, h := range chunks {
+		off := h.off
+		if off >= trak.off {
+			off += delta
+		}
+		for i := 0; i < h.n; i++ {
+			if h.co64 {
+				at := off + 16 + 8*i
+				if at+8 > len(out) {
+					return nil, 0, errMissing("co64")
+				}
+				v := binary.BigEndian.Uint64(out[at:])
+				binary.BigEndian.PutUint64(out[at:], v+uint64(delta))
+				continue
+			}
+			at := off + 16 + 4*i
+			if at+4 > len(out) {
+				return nil, 0, errMissing("stco")
+			}
+			v := binary.BigEndian.Uint32(out[at:])
+			binary.BigEndian.PutUint32(out[at:], v+uint32(delta))
+		}
+	}
+	return out, trak.off, nil
+}
+
+// inflateVideoStts grows the video stts size field without moving the next table.
+func inflateVideoStts(b []byte, extra int) ([]byte, error) {
+	h, ok := videoBox(b, "stts")
+	if !ok || h.hdr != 8 || extra < 1 {
+		return nil, errMissing("stts")
+	}
+	out := append([]byte{}, b...)
+	binary.BigEndian.PutUint32(out[h.off:], uint32(h.size+extra))
+	return out, nil
+}
+
+// hugeVideoStts splits the single video duration row so the last sample is huge.
+func hugeVideoStts(b []byte) ([]byte, error) {
+	h, ok := videoBox(b, "stts")
+	if !ok || h.size < 24 || binary.BigEndian.Uint32(b[h.off+12:]) != 1 {
+		return nil, errMissing("stts")
+	}
+	count := binary.BigEndian.Uint32(b[h.off+16:])
+	dur := binary.BigEndian.Uint32(b[h.off+20:])
+	if count < 2 || dur == 0 {
+		return nil, errMissing("stts row")
+	}
+	neu := make([]byte, 32)
+	binary.BigEndian.PutUint32(neu[:4], 32)
+	copy(neu[4:8], "stts")
+	binary.BigEndian.PutUint32(neu[12:], 2)
+	binary.BigEndian.PutUint32(neu[16:], count-1)
+	binary.BigEndian.PutUint32(neu[20:], dur)
+	binary.BigEndian.PutUint32(neu[24:], 1)
+	binary.BigEndian.PutUint32(neu[28:], 0x00100000)
+	return replaceRange(append([]byte{}, b...), h.off, h.size, neu), nil
+}
+
+// shortVideoStts lowers the single video stts count and leaves the duration.
+func shortVideoStts(b []byte, keep uint32) ([]byte, error) {
+	h, ok := videoBox(b, "stts")
+	if !ok || h.size < 24 || binary.BigEndian.Uint32(b[h.off+12:]) != 1 {
+		return nil, errMissing("stts")
+	}
+	if keep == 0 || keep >= binary.BigEndian.Uint32(b[h.off+16:]) {
+		return nil, errMissing("stts count")
+	}
+	out := append([]byte{}, b...)
+	binary.BigEndian.PutUint32(out[h.off+16:], keep)
+	return out, nil
+}
+
 func patchVideoCtts(b []byte, count, offset uint32) ([]byte, error) {
 	out := append([]byte{}, b...)
 	h, ok := videoBox(out, "ctts")

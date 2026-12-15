@@ -105,11 +105,13 @@ The combination "mdat size is 0 and there is no moov" is `moov-missing`, and the
 | `moov-before-mdat` | moov | later |
 | `moov-truncated` | moov | first version |
 | `moov-duplicate` | moov | later |
+| `moov-inner-gap` | moov | later |
 | `mdat-missing` | mdat | later |
 | `mdat-truncated` | mdat | first version |
 | `mdat-no-index` | mdat | first version |
 | `mdat-size-zero` | mdat | later |
 | `box-size-wrong` | box size | later |
+| `stbl-broken-size` | box size | later |
 | `box-size-past-eof` | box size | first version |
 | `box-size-zero` | box size | later |
 | `box-oversized` | box size | later |
@@ -120,6 +122,7 @@ The combination "mdat size is 0 and there is no moov" is `moov-missing`, and the
 | `stsc-bad` | tables | later |
 | `stts-bad` | tables | later |
 | `ctts-bad` | tables | later |
+| `ctts-past-media` | tables | later |
 | `stss-bad` | tables | later |
 | `elst-bad` | tables | later |
 | `duration-mismatch` | duration | later |
@@ -150,7 +153,7 @@ The combination "mdat size is 0 and there is no moov" is `moov-missing`, and the
 | `heif-no-moov` | not a movie | later |
 | `largesize-64` | file over 4 GiB | later |
 
-Scenario count: 52.
+Scenario count: 55.
 
 ## ftyp
 
@@ -276,6 +279,20 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 
 **Fixture.** Concatenate `ftyp` and `moov` from the faststart golden file, `mdat` from the same file, then a second `moov` whose every `stco` entry is increased by `0x100000` (past the file). Expected: the first index is chosen, and no samples are lost.
 
+### `moov-inner-gap`. Garbage between children of moov
+
+**Priority:** later
+
+**Bytes.** Inside `moov`, two real children are separated by bytes that are not a box. A typical place is between `mvhd` and the first `trak`. The parent size still covers both children and the gap. The children themselves have honest sizes.
+
+**Detection.** A child header does not start where the previous child ends. The walk moves one byte at a time and accepts the next header only when it is a known child of `moov` and its declared size lands on the next header or on the end of `moov`. `mvhd` still has to sit near the start of `moov`.
+
+**Repair.** Parse the children after the gap. Do not copy the gap into the output. The report names the resync offset and the gap length. Do not scan `mdat` or a sample for a four-character type.
+
+**Success.** `repaired`. The samples that the tables can place stay, and the output does not contain the gap bytes.
+
+**Fixture.** Insert a few non-box bytes between `mvhd` and the first `trak` of the faststart golden file, and grow the parent sizes. Expected: both tracks play, and the report names the gap.
+
 ## mdat
 
 ### `mdat-missing`. No media bytes
@@ -349,6 +366,20 @@ Audio with no recognized ADTS is reported as "audio was not recovered, there was
 **Success.** `repaired`, same samples, when the tables agree after the boundary is corrected.
 
 **Fixture.** On `avc-aac-moov-last.mp4`, write 16 into the `mdat` size. `moov` stays where it was.
+
+### `stbl-broken-size`. A sample table size misses the next table
+
+**Priority:** later
+
+**Bytes.** One box inside `stbl` has a size that does not meet the next table. The declared end falls inside the following box, or short of it. The other tables are intact. Known `stbl` children are `stsd`, `stts`, `ctts`, `stss`, `stsc`, `stsz`, `stz2`, `stco`, and `co64`.
+
+**Detection.** The size fits in the parent, but the next header does not start at the declared end. A later known table starts inside that span, and its own size lands on the next header or on the end of `stbl`.
+
+**Repair.** Cut the broken box back to the next table and keep reading the tables after it. Samples that those tables can place stay. A declared size above 5242880 is not damage by itself. Do not scan a table body for a four-character type except to find the next real header of this container.
+
+**Success.** `repaired`. The following tables are read. Sample bytes whose size and offset already lie in the media stay.
+
+**Fixture.** Add 10 to the video `stts` size and do not move the next table. Expected: the video samples stay.
 
 ### `box-size-past-eof`. Size points past the end of the file
 
@@ -479,11 +510,11 @@ Shared rule for this group. A table that does not fit in its box (the entry coun
 
 **Detection.** Compare the sum of `count` with `stsz`. Note zero durations, except a lone zero on the last sample.
 
-**Repair.** If the counts agree and the durations are zero, write the duration from the SPS VUI, or 3000 ticks at time scale `90000`, and say the frame rate was assumed. Audio: the AAC frame length comes from the `esds` configuration and the `mdhd` rate. If the sample count does not agree, adjust the last `count` to `stsz` when that row is the only mismatch. Otherwise drop the track tail back to a consistent prefix.
+**Repair.** If the counts agree and the durations are zero, write the duration from the SPS VUI, or 3000 ticks at time scale `90000`, and say the frame rate was assumed. A lone zero on the last sample stays for the rebuild step, which replaces it with the median of the earlier positive durations. When one duration is huge and the others are usable, replace that one duration with the median of the other positive durations. If no other positive duration exists, use the frame length from the parameter sets, and if that is missing use 3000 ticks at time scale `90000` for video. When `stts` has fewer durations than samples, fill the missing tail with the median of the positive durations already in the table and keep those samples. Do not drop the tail only because the time row is missing. The warning names the old sum and the new sum. Audio: the AAC frame length comes from the `esds` configuration and the `mdhd` rate.
 
 **Success.** `repaired`. The time in the report is computed from the new durations, and the old sum is named as well.
 
-**Fixture.** Set every video `duration` to 0. Leave `count` alone.
+**Fixture.** Set every video `duration` to 0. Leave `count` alone. A second file gives one video sample a huge duration and leaves the others usable. A third file lowers the video `stts` count below the sample count.
 
 ### `ctts-bad`. Composition offsets lie
 
@@ -498,6 +529,20 @@ Shared rule for this group. A table that does not fit in its box (the entry coun
 **Success.** `repaired`. The pictures are the same. If `ctts` was dropped, the report warns about picture order.
 
 **Fixture.** On a golden file that has B-frames (if the golden file has no `ctts`, add version 0 with one row covering every sample and offset `0xFFFFFFFF`). Expected: the output is version 1 with offset `-1`. A second file deliberately breaks the count, and then the box is removed.
+
+### `ctts-past-media`. A composition offset jumps past the media
+
+**Priority:** later
+
+**Bytes.** After the version-0 high bit is read as a signed value, one `ctts` offset has an absolute value greater than the track media duration. A normal B-frame offset, including a small negative one, is not this case. A missing `ctts` is not this case either: the composition offset stays 0.
+
+**Detection.** Compare each offset, after the sign fix, with the media duration from the repaired `stts` sum. An absolute value greater than that duration is damage. An absolute value that still fits in the media is kept.
+
+**Repair.** Set each offset that jumps past the media to 0, and warn that those samples follow decode order. Keep the `ctts` box. Do not create a `ctts` when the file has none, and do not invent B-frame order.
+
+**Success.** `repaired`. The samples stay. A normal offset, including a small negative one, is unchanged.
+
+**Fixture.** On the faststart golden file, set the video `ctts` offset to `0x00100000` and leave the version at 0. Expected: the output offset is 0, the box remains, and the samples stay.
 
 ### `stss-bad`. The sync-sample list lies
 

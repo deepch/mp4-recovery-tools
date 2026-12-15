@@ -77,7 +77,7 @@ func Walk(r io.ReaderAt, size int64, opt Options) (*Tree, error) {
 		end = opt.ScanLimit
 		t.TailTruncated = true
 	}
-	root, err := t.walk(r, 0, end, 1, true, opt)
+	root, err := t.walk(r, 0, end, 1, "", opt)
 	if err != nil {
 		return t, err
 	}
@@ -132,11 +132,13 @@ func (t *Tree) noteLimit(detail string) {
 	}
 }
 
-func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Options) ([]*Node, error) {
+func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, parent string, opt Options) ([]*Node, error) {
 	var nodes []*Node
 	var tops topCursor
 	pos := start
 	gap := int64(-1)
+	top := parent == ""
+	recover := resyncParent(parent)
 	for pos+8 <= end {
 		if len(nodes) >= maxSibling {
 			if err := t.warn(report.WarnBoxTooDeep, pos, opt); err != nil {
@@ -152,7 +154,37 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 		} else {
 			h, ok = readHeader(r, pos, end)
 		}
-		if !ok {
+		clip := int64(-1)
+		if recover {
+			if gap >= 0 {
+				if !knownLanding(r, parent, pos, end, ok, h) {
+					if opt.Strict {
+						if err := t.warn(report.WarnResync, gap, opt); err != nil {
+							return nodes, err
+						}
+					}
+					pos++
+					continue
+				}
+				if err := t.noteResync(gap, pos-gap, opt); err != nil {
+					return nodes, err
+				}
+				gap = -1
+			} else if !ok || !fitsParent(h, pos, end) {
+				gap = pos
+				if opt.Strict {
+					if err := t.warn(report.WarnResync, gap, opt); err != nil {
+						return nodes, err
+					}
+				}
+				pos++
+				continue
+			} else if h.size != 0 && !boundaryMeets(r, pos, end, h) {
+				if next, found := landingInside(r, parent, pos, end, h); found {
+					clip = next
+				}
+			}
+		} else if !ok {
 			if !top {
 				if err := t.warn(report.WarnBadBoxSize, pos, opt); err != nil {
 					return nodes, err
@@ -262,7 +294,12 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 			}
 		default:
 			n.Actual = h.size
-			if top {
+			if clip >= 0 {
+				n.Actual = clip - pos
+				if err := t.warnClip(pos, h.size, n.Actual, opt); err != nil {
+					return nodes, err
+				}
+			} else if top {
 				if err := t.correctSize(r, n, h, pos, end); err != nil {
 					return nodes, err
 				}
@@ -278,7 +315,7 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 			}
 		}
 		if descend(r, n) && n.Err != report.WarnBoxTooDeep && n.Actual > int64(n.HeaderLen) {
-			kids, err := t.walk(r, pos+int64(n.HeaderLen), pos+n.Actual, depth+1, false, opt)
+			kids, err := t.walk(r, pos+int64(n.HeaderLen), pos+n.Actual, depth+1, cc(n.FourCC), opt)
 			if err != nil {
 				return nodes, err
 			}
@@ -287,6 +324,11 @@ func (t *Tree) walk(r io.ReaderAt, start, end int64, depth int, top bool, opt Op
 		nodes = append(nodes, n)
 		t.note(n)
 		pos += n.Actual
+	}
+	if recover && gap >= 0 {
+		if err := t.noteResync(gap, end-gap, opt); err != nil {
+			return nodes, err
+		}
 	}
 	if top && gap >= 0 {
 		if err := t.warn(report.WarnResync, gap, opt); err != nil {
@@ -353,7 +395,7 @@ func (t *Tree) parseTyped(r io.ReaderAt) error {
 			t.Frags = append(t.Frags, fr)
 			continue
 		}
-		b, err := readSpan(r, n.Offset, n.Actual)
+		b, err := boxBytes(r, n)
 		if err != nil {
 			fr.Err = err
 			t.warnFrag(n, fmt.Sprintf("fragment %d cut_offset %d", moofSeq(r, n), n.Offset+n.Actual))
