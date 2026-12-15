@@ -262,6 +262,36 @@ func TestJobSurvivesRequestEnd(t *testing.T) {
 	if status != "succeeded" {
 		t.Fatalf("status %s", status)
 	}
+	listed := get(srv, "/v1/jobs/"+created.ID)
+	var listedBody struct {
+		Boxes []struct {
+			Type   string `json:"type"`
+			Offset int64  `json:"offset"`
+			Size   int64  `json:"size"`
+			Depth  int    `json:"depth"`
+		} `json:"boxes"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &listedBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(listedBody.Boxes) < 2 {
+		t.Fatalf("boxes %d", len(listedBody.Boxes))
+	}
+	var sawRoot, sawChild bool
+	for _, box := range listedBody.Boxes {
+		if box.Type == "" || box.Size <= 0 {
+			t.Fatalf("%#v", box)
+		}
+		if box.Type == "ftyp" && box.Offset == 0 && box.Depth == 0 {
+			sawRoot = true
+		}
+		if box.Depth > 0 {
+			sawChild = true
+		}
+	}
+	if !sawRoot || !sawChild {
+		t.Fatalf("root %v child %v", sawRoot, sawChild)
+	}
 	out := get(srv, "/v1/jobs/"+created.ID+"/output")
 	if out.Code != 200 {
 		t.Fatalf("output %d %s", out.Code, out.Body.String())

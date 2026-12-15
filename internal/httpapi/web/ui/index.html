@@ -21,9 +21,7 @@
       <h1>Recover the video and audio from a broken MP4 that can still be played.</h1>
     </header>
 
-    <hr class="rule">
-
-    <section class="panel only-idle" aria-labelledby="idle-title">
+    <section class="card only-idle" aria-labelledby="idle-title">
       <h2 class="prompt" id="idle-title">No file selected</h2>
       <p class="explain">It broke during recording, download, or copy. Choose a file.</p>
       <div class="actions">
@@ -34,9 +32,9 @@
       </div>
     </section>
 
-    <section class="panel only-working" aria-labelledby="work-title">
-      <h2 class="outcome outcome-work" id="work-title">Building a playable fragment</h2>
-      <dl class="spec">
+    <section class="card only-working" aria-labelledby="work-title">
+      <h2 class="outcome" id="work-title">Building a playable fragment</h2>
+      <dl class="stats">
         <div>
           <dt>File</dt>
           <dd id="work-file"></dd>
@@ -50,41 +48,62 @@
       <p class="note">No percentage. How much can be kept is known only at the end.</p>
     </section>
 
-    <section class="panel only-done" aria-labelledby="done-title">
+    <section class="card only-done" aria-labelledby="done-title">
       <p class="source">From <span id="done-source"></span></p>
-      <h2 class="outcome outcome-saved" id="done-title">Saved</h2>
-      <dl class="spec" id="done-spec">
+      <h2 class="outcome" id="done-title">Saved</h2>
+      <dl class="stats">
         <div>
           <dt>File</dt>
           <dd id="done-file"></dd>
         </div>
         <div>
-          <dt>Duration</dt>
-          <dd id="done-duration"></dd>
+          <dt>Input</dt>
+          <dd id="done-input"></dd>
         </div>
         <div>
           <dt>Kept</dt>
           <dd id="done-kept"></dd>
         </div>
         <div>
-          <dt>Dropped</dt>
-          <dd id="done-dropped"></dd>
+          <dt>Duration</dt>
+          <dd id="done-duration"></dd>
         </div>
       </dl>
+      <div class="tracks" id="track-list"></div>
       <p class="note" id="clear-note" hidden>No bytes were dropped, and there are no warnings.</p>
       <div class="warning" id="warning-box" hidden>
-        <p class="warning-kicker">Warning</p>
+        <p class="warning-kicker">Warnings</p>
         <div id="warning-list"></div>
       </div>
+
+      <h3>Samples</h3>
+      <div class="chart-wrap">
+        <svg id="chart" role="img" aria-label="Samples kept and samples dropped"></svg>
+        <p class="note" id="chart-empty" hidden>No samples in this report.</p>
+      </div>
+
+      <h3>Container</h3>
+      <p class="explain" id="bar-caption">Top-level boxes in file order.</p>
+      <canvas id="file-bar" class="file-bar" width="640" height="28" aria-hidden="true"></canvas>
+      <div class="box-head" id="box-head">
+        <span>Type</span>
+        <span>Offset</span>
+        <span>Size</span>
+      </div>
+      <div id="box-scroll" class="box-scroll">
+        <div id="box-host"></div>
+      </div>
+      <p class="note" id="box-empty" hidden>No boxes in this file.</p>
+
       <div class="actions">
         <a class="btn btn-primary" id="download">Download</a>
         <button class="btn btn-ghost" type="button" id="another">Another file</button>
       </div>
     </section>
 
-    <section class="panel only-failed" aria-labelledby="fail-title">
-      <h2 class="outcome" id="fail-title"></h2>
-      <dl class="spec">
+    <section class="card only-failed" aria-labelledby="fail-title">
+      <h2 class="outcome outcome-failed" id="fail-title"></h2>
+      <dl class="stats">
         <div id="fail-code-row">
           <dt>Code</dt>
           <dd id="fail-code"></dd>
@@ -97,6 +116,7 @@
     </section>
   </div>
 
+  <script src="map.js"></script>
   <script>
     (function () {
       var idle = document.getElementById("view-idle");
@@ -105,11 +125,17 @@
       var failed = document.getElementById("view-failed");
       var fileInput = document.getElementById("file");
       var download = document.getElementById("download");
+      var boxScroll = document.getElementById("box-scroll");
+      var boxHost = document.getElementById("box-host");
       var active = 0;
       var timer = 0;
       var lock = false;
       var desktop = false;
       var currentID = "";
+      var boxList = [];
+      var chartTracks = [];
+      var fileBytes = 0;
+      var boxPaint = 0;
 
       function show(input) {
         input.checked = true;
@@ -159,6 +185,7 @@
 
       function showFailure(code, message) {
         var title = document.getElementById("fail-title");
+        title.className = "outcome outcome-failed";
         if (code === "not_mp4") {
           title.textContent = "This is not an MP4.";
         } else if (code === "nothing_kept" || code === "encrypted") {
@@ -175,14 +202,189 @@
         show(failed);
       }
 
+      function svgNode(name) {
+        return document.createElementNS("http://www.w3.org/2000/svg", name);
+      }
+
+      function svgAttr(node, map) {
+        for (var key in map) node.setAttribute(key, map[key]);
+        return node;
+      }
+
+      function drawChart(svg, tracks) {
+        var empty = document.getElementById("chart-empty");
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        var list = tracks || [];
+        if (!list.length) {
+          empty.hidden = false;
+          svg.setAttribute("viewBox", "0 0 640 8");
+          svg.setAttribute("height", "8");
+          svg.setAttribute("aria-label", "No samples in this report.");
+          return;
+        }
+        empty.hidden = true;
+        var width = 640;
+        var labelW = 140;
+        var numW = 56;
+        var barH = 10;
+        var rowH = 48;
+        var top = 8;
+        var height = top + list.length * rowH + 28;
+        svgAttr(svg, {
+          viewBox: "0 0 " + width + " " + height,
+          width: "100%",
+          height: String(height)
+        });
+        var max = 1;
+        var summary = [];
+        for (var i = 0; i < list.length; i++) {
+          var kept = whole(list[i].samples_kept);
+          var dropped = whole(list[i].samples_dropped);
+          if (kept > max) max = kept;
+          if (dropped > max) max = dropped;
+        }
+        var barW = width - labelW - numW - 28;
+        if (barW < 48) barW = 48;
+        for (var t = 0; t < list.length; t++) {
+          var tr = list[t] || {};
+          var keptN = whole(tr.samples_kept);
+          var droppedN = whole(tr.samples_dropped);
+          var y = top + t * rowH;
+          var name = tr.kind || "track";
+          if (tr.codec) name += " " + tr.codec;
+          summary.push(name + ", " + keptN + " kept, " + droppedN + " dropped");
+          var label = svgAttr(svgNode("text"), { x: "0", y: String(y + 14), "class": "chart-label" });
+          label.textContent = name;
+          svg.appendChild(label);
+          paintBar(svg, labelW, y + 2, barW, barH, keptN, max, "#15803d");
+          paintBar(svg, labelW, y + 18, barW, barH, droppedN, max, "#d97706");
+        }
+        var legendY = top + list.length * rowH + 2;
+        swatch(svg, 0, legendY, "#15803d", "Kept");
+        swatch(svg, 92, legendY, "#d97706", "Dropped");
+        svg.setAttribute("aria-label", summary.join(". "));
+      }
+
+      function paintBar(svg, x, y, barW, barH, value, max, color) {
+        var w = Math.round((value / max) * barW);
+        if (value > 0 && w < 2) w = 2;
+        svg.appendChild(svgAttr(svgNode("rect"), {
+          x: String(x),
+          y: String(y),
+          width: String(w),
+          height: String(barH),
+          rx: "4",
+          fill: color
+        }));
+        var num = svgAttr(svgNode("text"), {
+          x: String(x + barW + 8),
+          y: String(y + 9),
+          "class": "chart-num"
+        });
+        num.textContent = String(value);
+        svg.appendChild(num);
+      }
+
+      function swatch(svg, x, y, color, word) {
+        svg.appendChild(svgAttr(svgNode("rect"), {
+          x: String(x),
+          y: String(y),
+          width: "10",
+          height: "10",
+          rx: "2",
+          fill: color
+        }));
+        var text = svgAttr(svgNode("text"), {
+          x: String(x + 16),
+          y: String(y + 9),
+          "class": "chart-label"
+        });
+        text.textContent = word;
+        svg.appendChild(text);
+      }
+
+      function barColor(type) {
+        switch (type) {
+          case "ftyp": return "#1d4ed8";
+          case "moov": return "#0f766e";
+          case "mdat": return "#475569";
+          case "free":
+          case "skip": return "#cbd5e1";
+          case "moof": return "#0369a1";
+          default: return "#94a3b8";
+        }
+      }
+
+      function drawBar(canvas, boxes, size) {
+        var cssW = canvas.clientWidth || 640;
+        if (cssW < 40) cssW = 640;
+        var cssH = 28;
+        var dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.floor(cssW * dpr));
+        canvas.height = Math.max(1, Math.floor(cssH * dpr));
+        var g = canvas.getContext("2d");
+        if (!g) return;
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        g.clearRect(0, 0, cssW, cssH);
+        var total = size > 0 ? size : 0;
+        var list = boxes || [];
+        if (total <= 0) {
+          for (var i = 0; i < list.length; i++) {
+            var box = list[i];
+            if (!box || box.depth) continue;
+            var end = whole(box.offset) + whole(box.size);
+            if (end > total) total = end;
+          }
+        }
+        if (total <= 0) return;
+        for (var n = 0; n < list.length; n++) {
+          var item = list[n];
+          if (!item || item.depth) continue;
+          var x = (whole(item.offset) / total) * cssW;
+          var w = (whole(item.size) / total) * cssW;
+          if (item.size > 0 && w < 0.6) w = 0.6;
+          if (x < 0) {
+            w += x;
+            x = 0;
+          }
+          if (x > cssW) continue;
+          if (x + w > cssW) w = cssW - x;
+          if (w <= 0) continue;
+          g.fillStyle = barColor(item.type);
+          g.fillRect(x, 0, w, cssH);
+        }
+      }
+
+      function paintResult() {
+        drawChart(document.getElementById("chart"), chartTracks);
+        drawBar(document.getElementById("file-bar"), boxList, fileBytes);
+        if (window.BoxMap) {
+          BoxMap.render(boxHost, boxList, boxScroll.scrollTop, boxScroll.clientHeight || 240);
+        }
+      }
+
       function fillReport(job) {
         var rep = job.report || {};
         var partial = !!(rep.truncated || rep.duration_estimated);
+        var samplesKept = 0;
+        var samplesDropped = 0;
+        var list = rep.tracks || [];
+        for (var i = 0; i < list.length; i++) {
+          samplesKept += whole(list[i] && list[i].samples_kept);
+          samplesDropped += whole(list[i] && list[i].samples_dropped);
+        }
+        var input = whole(rep.input_bytes);
+        var kept = whole(rep.bytes_kept);
+        var partDropped = partial || samplesDropped > 0;
         var title = document.getElementById("done-title");
         title.textContent = partial ? "Saved in part" : "Saved";
-        title.className = partial ? "outcome outcome-part" : "outcome outcome-saved";
+        if (partDropped) title.className = "outcome outcome-part";
+        else if (samplesKept > 0) title.className = "outcome outcome-kept";
+        else title.className = "outcome";
         document.getElementById("done-source").textContent = job.filename || "";
         document.getElementById("done-file").textContent = recoveredName(job.filename);
+        document.getElementById("done-input").textContent = bytes(input);
+        document.getElementById("done-kept").textContent = bytes(kept);
         var duration = document.getElementById("done-duration");
         duration.textContent = "";
         duration.appendChild(document.createTextNode(clock(rep.duration_estimate_ms)));
@@ -191,31 +393,24 @@
           about.textContent = "about";
           duration.appendChild(about);
         }
-        var spec = document.getElementById("done-spec");
-        var oldRows = spec.querySelectorAll(".track-row");
-        for (var r = 0; r < oldRows.length; r++) oldRows[r].remove();
-        var keptRow = document.getElementById("done-kept").parentNode;
-        var list = rep.tracks || [];
-        for (var i = 0; i < list.length; i++) {
-          var tr = list[i] || {};
+        var trackList = document.getElementById("track-list");
+        trackList.textContent = "";
+        for (var t = 0; t < list.length; t++) {
+          var tr = list[t] || {};
           var row = document.createElement("div");
-          row.className = "track-row";
-          var dt = document.createElement("dt");
-          dt.textContent = tr.kind || "track";
-          var dd = document.createElement("dd");
-          dd.appendChild(document.createTextNode(tr.codec || ""));
-          var small = document.createElement("small");
-          small.textContent = whole(tr.samples_kept) + " samples kept, " + whole(tr.samples_dropped) + " dropped";
-          dd.appendChild(small);
-          row.appendChild(dt);
-          row.appendChild(dd);
-          spec.insertBefore(row, keptRow);
+          row.className = "track";
+          var kind = document.createElement("p");
+          kind.className = "kind";
+          kind.textContent = (tr.kind || "track") + (tr.codec ? " " + tr.codec : "");
+          var keptP = document.createElement("p");
+          keptP.textContent = whole(tr.samples_kept) + " samples kept";
+          var dropP = document.createElement("p");
+          dropP.textContent = whole(tr.samples_dropped) + " samples dropped";
+          row.appendChild(kind);
+          row.appendChild(keptP);
+          row.appendChild(dropP);
+          trackList.appendChild(row);
         }
-        var kept = whole(rep.bytes_kept);
-        var input = whole(rep.input_bytes);
-        var dropped = input > kept ? input - kept : 0;
-        document.getElementById("done-kept").textContent = bytes(kept);
-        document.getElementById("done-dropped").textContent = bytes(dropped);
         var warnings = rep.warnings || [];
         var warningList = document.getElementById("warning-list");
         warningList.textContent = "";
@@ -225,7 +420,14 @@
           warningList.appendChild(p);
         }
         document.getElementById("warning-box").hidden = warnings.length === 0;
-        document.getElementById("clear-note").hidden = partial || dropped !== 0 || warnings.length !== 0;
+        document.getElementById("clear-note").hidden = partDropped || warnings.length !== 0;
+        chartTracks = list;
+        fileBytes = input;
+        boxList = job.boxes || [];
+        var emptyBoxes = boxList.length === 0;
+        document.getElementById("box-empty").hidden = !emptyBoxes;
+        document.getElementById("box-head").hidden = emptyBoxes;
+        boxScroll.hidden = emptyBoxes;
         currentID = job.id || "";
         if (desktop) {
           download.removeAttribute("href");
@@ -233,6 +435,10 @@
           download.href = "/v1/jobs/" + encodeURIComponent(job.id) + "/output";
         }
         show(done);
+        requestAnimationFrame(function () {
+          boxScroll.scrollTop = 0;
+          paintResult();
+        });
       }
 
       function poll(id, generation) {
@@ -385,6 +591,7 @@
         currentID = "";
         fileInput.value = "";
         download.removeAttribute("href");
+        boxList = [];
         show(idle);
       }
 
@@ -396,6 +603,23 @@
 
       document.getElementById("browse").addEventListener("click", openDesktop);
       download.addEventListener("click", saveDesktop);
+      boxScroll.addEventListener("scroll", function () {
+        if (boxPaint) return;
+        boxPaint = requestAnimationFrame(function () {
+          boxPaint = 0;
+          if (window.BoxMap) {
+            BoxMap.render(boxHost, boxList, boxScroll.scrollTop, boxScroll.clientHeight || 240);
+          }
+        });
+      });
+      window.addEventListener("resize", function () {
+        if (!done.checked) return;
+        if (boxPaint) return;
+        boxPaint = requestAnimationFrame(function () {
+          boxPaint = 0;
+          paintResult();
+        });
+      });
 
       fileInput.disabled = true;
       fetch("/v1/meta").then(function (res) {

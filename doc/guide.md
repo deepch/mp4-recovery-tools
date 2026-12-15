@@ -60,6 +60,8 @@ Open `http://127.0.0.1:8080`. The idle screen says **Browse**. Choose a file, or
 
 On success the heading is **Saved** or **Saved in part**, and **Download** fetches the new file. The download name ends in `.recovered.mp4`.
 
+The finished page lists input bytes, bytes kept, duration, each track's samples kept and samples dropped, and the warning codes. One chart compares samples kept with samples dropped. A bar shows the file in order, then the box list shows each box type, offset, and size. The heading is green when samples were kept and nothing was dropped, and amber when part of the file was dropped. A failure is red.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MP4RECOVER_ADDR` | `:8080` | Listen address. |

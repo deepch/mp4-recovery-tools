@@ -2,9 +2,9 @@
 
 This tool repairs a broken MP4, keeps as much playable video and audio as it can, and the report says what was dropped.
 
-![The local service at a desktop width, with Browse on the idle screen.](doc/img/service-desktop.png)
+![The local service after a repair, at a desktop width.](doc/img/service-desktop.png)
 
-![The same service page at a narrow width.](doc/img/service-narrow.png)
+![The same repair at a narrow width.](doc/img/service-narrow.png)
 
 ## Quick start
 

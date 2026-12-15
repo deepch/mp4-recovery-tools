@@ -18,6 +18,15 @@ import (
 	"github.com/deepch/mp4-recovery-tools/internal/report"
 )
 
+// Box is one input box in tree order. The page draws it after a repair.
+// The repair itself does not read this list.
+type Box struct {
+	Type   string `json:"type"`
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size"`
+	Depth  int    `json:"depth"`
+}
+
 const (
 	StatusQueued    = "queued"
 	StatusRunning   = "running"
@@ -46,6 +55,7 @@ type Job struct {
 	Report   *report.Report   `json:"report"`
 	Error    *Error           `json:"error"`
 	Warnings []report.Warning `json:"warnings"`
+	Boxes    []Box            `json:"boxes,omitempty"`
 }
 
 type state struct {
@@ -56,6 +66,7 @@ type state struct {
 	Error    *Error           `json:"error"`
 	Warnings []report.Warning `json:"warnings"`
 	Created  time.Time        `json:"created"`
+	Boxes    []Box            `json:"-"`
 }
 
 // Store is the on-disk job queue.
@@ -257,6 +268,11 @@ func (s *Store) run(id string) {
 		slog.Info("job", "id", id, "status", StatusFailed)
 		return
 	}
+	boxes := outlineFile(filepath.Join(dir, "input"))
+	if err := saveBoxes(dir, boxes); err != nil {
+		slog.Info("boxes", "id", id, "err", err)
+	}
+	s.rememberBoxes(id, boxes)
 	s.finish(id, StatusSucceeded, &rep, &rep, nil)
 	slog.Info("job", "id", id, "status", StatusSucceeded)
 }
@@ -350,6 +366,9 @@ func (s *Store) load() error {
 		if st.Warnings == nil {
 			st.Warnings = []report.Warning{}
 		}
+		if st.Status == StatusSucceeded {
+			st.Boxes = loadBoxes(filepath.Join(s.dir, st.ID))
+		}
 		s.jobs[st.ID] = st
 	}
 	return nil
@@ -408,7 +427,20 @@ func (st *state) view() Job {
 	if j.Warnings == nil {
 		j.Warnings = []report.Warning{}
 	}
+	if st.Status == StatusSucceeded && len(st.Boxes) > 0 {
+		j.Boxes = append([]Box{}, st.Boxes...)
+	}
 	return j
+}
+
+func (s *Store) rememberBoxes(id string, boxes []Box) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.jobs[id]
+	if !ok {
+		return
+	}
+	st.Boxes = boxes
 }
 
 func writeState(dir string, st *state) error {
