@@ -369,7 +369,11 @@ func (c *collector) finishIndex(units []indexUnit) {
 	var video *Track
 	if len(videos) > 0 && sps != nil && pps != nil {
 		if cd, err := h264parser.NewCodecDataFromSPSAndPPS(sps, pps); err == nil {
-			video = c.videoTrack(videos, run, units, sps, cd)
+			built, filled := c.videoTrack(videos, run, units, sps, cd)
+			if filled && built != nil {
+				c.warn(report.WarnDurationEstimated, "")
+			}
+			video = built
 		}
 	}
 	// Pictures with no parameter set in the media are not a video track,
@@ -429,10 +433,10 @@ func audioRun(c *collector, units []indexUnit) []indexUnit {
 	return run
 }
 
-func (c *collector) videoTrack(videos, run []indexUnit, units []indexUnit, sps []byte, cd h264parser.CodecData) *Track {
+func (c *collector) videoTrack(videos, run []indexUnit, units []indexUnit, sps []byte, cd h264parser.CodecData) (*Track, bool) {
 	ticks, filled := videoDurations(units, run, sps)
 	if len(ticks) != len(videos) {
-		return nil
+		return nil, false
 	}
 	tr := Track{
 		Kind:       "video",
@@ -450,10 +454,7 @@ func (c *collector) videoTrack(videos, run []indexUnit, units []indexUnit, sps [
 			Timescale: videoScale,
 		})
 	}
-	if filled {
-		c.warn(report.WarnDurationEstimated, "")
-	}
-	return &tr
+	return &tr, filled
 }
 
 func audioTrack(run []indexUnit) (Track, bool) {
