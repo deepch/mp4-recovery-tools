@@ -22,7 +22,7 @@ type Result struct {
 // Apply rewrites sample ticks onto the output timescale.
 // Video uses 90000. Audio uses the codec sample rate.
 func Apply(m salvage.Media, tree *boxtree.Tree, inputSize int64) Result {
-	est := false
+	est := durationWasFilled(m.Warnings)
 	for i := range m.Tracks {
 		tr := &m.Tracks[i]
 		scale := outputScale(tr)
@@ -71,6 +71,15 @@ func Apply(m salvage.Media, tree *boxtree.Tree, inputSize int64) Result {
 		DurationEstimated: est,
 		Warnings:          extra,
 	}
+}
+
+func durationWasFilled(warnings []report.Warning) bool {
+	for _, w := range warnings {
+		if w.Code == report.WarnDurationEstimated {
+			return true
+		}
+	}
+	return false
 }
 
 func outputScale(tr *salvage.Track) int64 {
