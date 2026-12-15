@@ -128,6 +128,7 @@ func scenarios(seed []byte) []scenario {
 		{"tail-extra", func(t *testing.T) { tailExtra(t, seed) }},
 		{"avcc-missing", func(t *testing.T) { avccMissing(t, seed) }},
 		{"box-size-wrong", func(t *testing.T) { boxSizeWrong(t, seed) }},
+		{"box-overlaps-mdat", func(t *testing.T) { boxOverlapsMdat(t, seed) }},
 		{"stbl-broken-size", func(t *testing.T) { stblBrokenSize(t, seed) }},
 		{"box-size-zero", func(t *testing.T) { boxSizeZero(t, seed) }},
 		{"ctts-bad", func(t *testing.T) { cttsBad(t, seed) }},
