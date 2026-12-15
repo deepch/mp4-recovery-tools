@@ -11,6 +11,7 @@ import (
 // stss, or ctts box is decoded with UnmarshalPrefix, then the movie is read
 // again. Version 1 composition offsets keep the signed value that prefix read.
 func readMovie(b []byte, offset int) *mp4io.Movie {
+	b = clampEntryCounts(b)
 	if m, ok := unmarshalMovie(b, offset); ok {
 		return m
 	}
@@ -67,6 +68,74 @@ func relaxTables(b []byte, offset int) ([]byte, []cttsSign) {
 		return nil, nil
 	}
 	return out, signs
+}
+
+// clampEntryCounts lowers a sample-table entry count that claims more
+// rows than the box holds. The rows that fit stay. A count that fits is
+// left alone, and a constant sample size has no row array to clamp.
+func clampEntryCounts(b []byte) []byte {
+	if len(b) < 16 {
+		return b
+	}
+	out := append([]byte(nil), b...)
+	changed := false
+	var walk func(start, end int)
+	walk = func(start, end int) {
+		pos := start
+		for pos+8 <= end {
+			declared := int(binary.BigEndian.Uint32(out[pos:]))
+			if declared < 8 || pos+declared > end {
+				return
+			}
+			typ := string(out[pos+4 : pos+8])
+			if movieContainer(typ) {
+				walk(pos+8, pos+declared)
+			} else if shrinkEntryCount(out[pos : pos+declared]) {
+				changed = true
+			}
+			pos += declared
+		}
+	}
+	walk(8, len(out))
+	if !changed {
+		return b
+	}
+	return out
+}
+
+// shrinkEntryCount sets the entry count to the number of rows that fit.
+// It reports whether the count changed.
+func shrinkEntryCount(box []byte) bool {
+	if len(box) < 16 {
+		return false
+	}
+	countAt, entry := 12, 0
+	switch string(box[4:8]) {
+	case "stts", "ctts":
+		entry = 8
+	case "stsc":
+		entry = 12
+	case "stco", "stss":
+		entry = 4
+	case "stsz":
+		if len(box) < 20 || binary.BigEndian.Uint32(box[12:16]) != 0 {
+			return false
+		}
+		countAt, entry = 16, 4
+	default:
+		return false
+	}
+	if countAt+4 > len(box) || entry < 1 {
+		return false
+	}
+	room := len(box) - (countAt + 4)
+	fit := room / entry
+	count := uint64(binary.BigEndian.Uint32(box[countAt:]))
+	if count <= uint64(fit) {
+		return false
+	}
+	binary.BigEndian.PutUint32(box[countAt:], uint32(fit))
+	return true
 }
 
 func findTruncatedTable(b []byte) (off, avail, index int, ok bool) {

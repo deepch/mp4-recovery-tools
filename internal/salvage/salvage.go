@@ -1706,6 +1706,10 @@ func codecOf(tr *mp4io.Track) (av.CodecData, string, string, error) {
 		if kept, name, audioKind, ok := uniformG711(tr); ok {
 			return kept, name, audioKind, nil
 		}
+		// The entry fourcc can be a flipped byte. avcC is the parameter set.
+		if cd, ok := codecFromAVCC(tr); ok {
+			return cd, "avc1", "video", nil
+		}
 		return nil, fourcc, kind, report.Errorf(report.WarnCodecUnsupported, "%s", fourcc)
 	}
 	if detail, out, ok := missingParameterSets(tr); ok {
@@ -1756,6 +1760,118 @@ func sampleEntry(tr *mp4io.Track) (string, string) {
 	default:
 		return tag, ""
 	}
+}
+
+// codecFromAVCC reads a parameter set from an avcC child of a sample entry
+// whose fourcc byte is no longer a character. A renamed entry such as av01
+// is still four characters and stays unsupported. The set has to parse.
+// Nothing is invented.
+func codecFromAVCC(tr *mp4io.Track) (av.CodecData, bool) {
+	st := sampleTable(tr)
+	if st == nil || st.SampleDesc == nil {
+		return nil, false
+	}
+	for _, u := range st.SampleDesc.Unknowns {
+		d, ok := u.(*mp4io.Dummy)
+		if !ok || !damagedFourCC(d.Tag_) {
+			continue
+		}
+		raw, ok := visualChild(d.Data, "avcC")
+		if !ok {
+			continue
+		}
+		sps, pps, ok := avcRecord(raw)
+		if !ok || len(sps) < 4 || len(pps) < 1 || sps[0]&0x1f != 7 {
+			continue
+		}
+		if _, err := h264parser.ParseSPS(sps); err != nil {
+			continue
+		}
+		cd, err := h264parser.NewCodecDataFromSPSAndPPS(sps, pps)
+		if err != nil {
+			continue
+		}
+		return cd, true
+	}
+	return nil, false
+}
+
+// visualChild returns the payload of a child box in a visual sample entry.
+// Children start after the 78-byte visual header.
+func visualChild(entry []byte, typ string) ([]byte, bool) {
+	const childAt = 86
+	if len(entry) < childAt+8 {
+		return nil, false
+	}
+	pos := childAt
+	for pos+8 <= len(entry) {
+		sz := int(binary.BigEndian.Uint32(entry[pos:]))
+		if sz < 8 || pos+sz > len(entry) {
+			return nil, false
+		}
+		if string(entry[pos+4:pos+8]) == typ {
+			return entry[pos+8 : pos+sz], true
+		}
+		pos += sz
+	}
+	return nil, false
+}
+
+func avcRecord(raw []byte) (sps, pps []byte, ok bool) {
+	if len(raw) < 7 {
+		return nil, nil, false
+	}
+	nSPS := int(raw[5] & 0x1f)
+	if nSPS < 1 {
+		return nil, nil, false
+	}
+	o := 6
+	sps, o, ok = takeRecordNAL(raw, o)
+	if !ok {
+		return nil, nil, false
+	}
+	for i := 1; i < nSPS; i++ {
+		_, o, ok = takeRecordNAL(raw, o)
+		if !ok {
+			return nil, nil, false
+		}
+	}
+	if o >= len(raw) {
+		return nil, nil, false
+	}
+	nPPS := int(raw[o])
+	o++
+	if nPPS < 1 {
+		return nil, nil, false
+	}
+	pps, _, ok = takeRecordNAL(raw, o)
+	if !ok {
+		return nil, nil, false
+	}
+	return sps, pps, true
+}
+
+func takeRecordNAL(b []byte, o int) ([]byte, int, bool) {
+	if o+2 > len(b) {
+		return nil, o, false
+	}
+	n := int(binary.BigEndian.Uint16(b[o:]))
+	o += 2
+	if n < 1 || o+n > len(b) {
+		return nil, o, false
+	}
+	return b[o : o+n], o + n, true
+}
+
+// damagedFourCC is a sample-entry tag with a byte outside the printable range.
+func damagedFourCC(tag mp4io.Tag) bool {
+	b := [4]byte{byte(tag >> 24), byte(tag >> 16), byte(tag >> 8), byte(tag)}
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return true
+		}
+	}
+	return false
 }
 
 func writtenFourCC(fourcc string) string {
