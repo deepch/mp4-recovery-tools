@@ -2,7 +2,7 @@ module github.com/deepch/mp4-recovery-tools
 
 go 1.26.0
 
-require github.com/deepch/vdk v0.0.36-0.20261215072022-5edddba27b0b // 5edddba27b0bc548504c9d509c428e4a27426a39
+require github.com/deepch/vdk v0.0.36
 
 require (
 	github.com/dop251/goja v0.0.0-20261213222414-9017140e7b25
@@ -37,8 +37,8 @@ require (
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/fasttemplate v1.2.2 // indirect
 	github.com/wailsapp/go-webview2 v1.0.22 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.61.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
