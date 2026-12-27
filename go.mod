@@ -6,7 +6,7 @@ require github.com/deepch/vdk v0.0.36
 
 require (
 	github.com/dop251/goja v0.0.0-20261213222414-9017140e7b25
-	github.com/wailsapp/wails/v2 v2.17.1
+	github.com/wailsapp/wails/v2 v2.17.4
 )
 
 require (
