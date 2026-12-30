@@ -1,17 +1,17 @@
 # Guide
 
-mp4recover keeps as much playable video and audio as a broken MP4 still has. The report names what was kept and what was dropped. The same engine serves the command, the local service, and the desktop window.
+./mp4recover keeps as much playable video and audio as a broken MP4 still has. The report names what was kept and what was dropped. The same engine serves the command, the local service, and the desktop window.
 
 ## Install
 
-The module requires Go 1.26.
+The module requires Go 1.26.0 or later.
 
 ```sh
 go build -o mp4recover ./cmd/mp4recover
 go build -o mp4recover-svc ./cmd/mp4recover-svc
 ```
 
-`mp4recover version` prints `0.1.0`.
+`./mp4recover version` prints `0.1.0` from the [CLI constant](../internal/cli/cli.go). Use the archive name and SHA256SUMS from [v0.1.2](https://github.com/deepch/mp4-recovery-tools/releases/tag/v0.1.2) to identify a downloaded build. The release tag and the CLI string differ.
 
 The desktop window is `cmd/mp4recover-desktop`. That package is built only with the `desktop` tag, and it links [Wails](https://github.com/wailsapp/wails) v2. A plain `go test ./...` does not compile it and does not open a window.
 
@@ -22,9 +22,9 @@ go build -tags desktop -o mp4recover-desktop ./cmd/mp4recover-desktop
 ## Command line
 
 ```sh
-mp4recover repair input.mp4 -o output.mp4
-mp4recover probe input.mp4
-mp4recover version
+./mp4recover repair input.mp4 -o output.mp4
+./mp4recover probe input.mp4
+./mp4recover version
 ```
 
 `repair` reads `input.mp4` and writes a new progressive MP4 at the `-o` path. The input file is not changed. Text goes to stdout. The log goes to stderr.

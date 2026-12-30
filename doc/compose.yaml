@@ -1,0 +1,9 @@
+services:
+  recovery:
+    build:
+      context: ..
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      MP4RECOVER_ADDR: ":8080"
+      MP4RECOVER_MAX_BYTES: "2147483648"
